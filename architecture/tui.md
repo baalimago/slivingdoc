@@ -17,7 +17,7 @@ Read this when: changing any line a command prints for a person, adding a comman
 | `internal/cli/cli.go` | `Run`: wraps `ProcessOptions` stderr in a `tui.Guard` before it builds the logger and routes |
 | `internal/cli/route.go` | `router`: routing, `fail` (the one-line error), `help`, `styleHelp` |
 | `internal/cli/home.go` | `commandGroups`, `router.home` (the home screen), `router.usage`, `router.loginStatus`, `router.commandTable` |
-| `internal/app/present.go` | `ProcessOptions.errStyle`/`outStyle`/`styleOf` (the `Style` seam), `pickable`, `spacesTable`, `spaceRows`, `pickSpace`, `pickLogins`, `skipped`, `line`, the space listing (`Space.render`, `Space.hints`, `spaceRowLine`, `directoryDisplay`, `spaceAccess`, `spaceOwner`, `headerAccount`), and the space picker (`ProcessOptions.spacePicker`, `spacePickerRows`, `spacePickerRow`, `spaceTarget`, `createRowText`, `namePrompt`) |
+| `internal/app/present.go` | `ProcessOptions.errStyle`/`outStyle`/`styleOf` (the `Style` seam), `pickable`, `spacesTable`, `spaceRows` (the login's space table), `pickSpace`, `pickLogins`, `skipped`, `line`, the space listing (`Space.render`, `Space.renderPage`, `pageLine`, `Space.hints`, `spaceRowLine`, `directoryDisplay`, `cappedDirectories`, `spaceAccess`, `spaceOwner`, `headerAccount`, `groupHeaderLine`, `emptyGroupLine`), and the space picker (`ProcessOptions.spacePicker`, `spacePickerRows`, `spacePickerRow`, `spaceTarget`, `createRowText`, `namePrompt`) |
 | `internal/app/config.go` | `EnvLookup`: the `getenv` that `Detect` reads, over `ProcessOptions.Env` |
 | `internal/app/status.go` | `LoginStatus`, `StoredLogins` (the home screen's login lines, from the credentials file only) |
 | `internal/app/progress.go` | `Runtime.WithProgress` (the pull/commit progress line), `Runtime.Target`; `statuslog.go`: `ReportStatus` (whose `space: remembered space` or `bucket: remembered bucket` trailer is dimmed like every other detail line), `ReportLog` render through the same style |
@@ -50,8 +50,10 @@ serve            Styled stderr → "◆ slivingdoc serve · <space|bucket> · <r
 login            header, Open/Code rows, the ▲ warning, a countdown spinner, the approval block with the spaces table,
                  the y/N prompt, then (on a terminal, no default chosen, 2+ spaces) the space picker
 space            on a terminal: the picker with the default marked and a create row per backend;
-                 elsewhere the list (Styled: table; Plain: "* name …")
+                 elsewhere the list (Styled: table; Plain: "* name …");
+                 with --page/--page-size: the same group headers, the page's rows and a caption, never the picker
 logout           on a terminal with 2+ logins and no --site/SLIVINGDOC_SITE: a picker of the logins (several allowed)
+slivingdoc -json <query>   no styling at all: one JSON object per line on each stream (cli.md, JSON queries)
 ```
 
 ## Behavior
@@ -75,6 +77,8 @@ logout           on a terminal with 2+ logins and no --site/SLIVINGDOC_SITE: a p
 **The masked read.** `ReadMasked` is the secret prompt of `pull`, `commit` and `encrypt`: it puts stdin in raw mode, prints its label, and draws one `*` per character typed, so a passphrase never appears on the screen. Raw mode clears the terminal's echo and its output post-processing, so the reader draws the line end itself as `\r\n`, and it restores the terminal in a defer; a failed restore is returned beside the read. The read is byte-at-a-time over `readMaskedLine`: Enter finishes the line, Delete or Backspace drops the last character and its star, and an incomplete UTF-8 rune draws nothing until it is complete, so a multi-byte character is one star and one erase. Arrow keys and other escape sequences are dropped by a small state (`ESC`, `ESC [ …final`, `ESC O x`) rather than becoming characters of the secret, and other control bytes are ignored. Ctrl-C returns `ErrInterrupt`, Ctrl-D returns the bytes typed so far with `io.EOF`, and end of input returns the bytes with its cause. The label is drawn after the terminal stops echoing, so nothing typed at the prompt can be echoed before the mask is in place. `app.SecretPrompt.ReadSecret` takes this path only when its source is a terminal file and its buffered reader holds nothing, so a pipe, an injected reader and a buffered line keep the plain read; an interrupt and a bare Ctrl-D become `KEY_REQUIRED` ([encryption.md](./encryption.md), The terminal ask of `pull` and `commit`).
 
 **Colours.** The palette is the site's (`--glow` #5aa2ff brand blue, `--ok` #19b876 green, `--warn` #f0a03c amber) plus slivingdoc's own failure red #f26d6d, which the site does not use, in 24-bit when `COLORTERM` announces it, else the 16-colour codes 34, 32, 33, 31; dim is `2`, bold `1`.
+
+**JSONL is not a presentation.** With `-json` nothing here draws anything: no style, mark, header, table, spinner, picker or prompt reaches either stream, because every line is one JSON object ([cli.md](./cli.md), JSON output). Query presenters and pull/commit operation presenters write compact records (`app.WriteJSONLine`) in place of the text report, and the space listing writes one `space.list` record instead of the table, the plain `*` list and the picker. Text mode keeps every form above unchanged, including the paginated listing's group headers, page rows and `page N, S rows per page, T targets` caption (`Space.renderPage`, `pageLine`), which appears only when `--page` or `--page-size` asks for a window, and a page never opens the picker.
 
 ## Gotchas
 

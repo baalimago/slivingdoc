@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"flag"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -748,5 +749,34 @@ func TestReportReadOnlyTrailerUnchanged(t *testing.T) {
 	}
 	if want := existingLines + "writable: notes\nread-only: docs\npath-rule: longest match decides\n"; withWritable.String() != want {
 		t.Fatalf("both-sets error output = %q, want %q", withWritable.String(), want)
+	}
+}
+
+// TestPrefixedKeepsAuthoredRefusals proves the command prefix a wrapper adds
+// keeps a refusal authored and cause-free, so a record carries the same line
+// text mode prints, while any other failure stays an ordinary wrap (J8).
+func TestPrefixedKeepsAuthoredRefusals(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name     string
+		err      error
+		want     string
+		wantOk   bool
+		wantLine string
+	}{
+		{name: "authored refusal", err: Refuse("at most one path, got %d", 2), want: "status: at most one path, got 2", wantOk: true, wantLine: "status: at most one path, got 2"},
+		{name: "cause-carrying failure", err: fmt.Errorf("scan: %w", io.ErrClosedPipe), want: "status: scan: io: read/write on closed pipe", wantOk: false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			prefixed := Prefixed("status", tt.err)
+			if prefixed.Error() != tt.want {
+				t.Fatalf("Prefixed() = %q, want %q", prefixed.Error(), tt.want)
+			}
+			message, ok := RefusalMessage(prefixed)
+			if ok != tt.wantOk || message != tt.wantLine {
+				t.Fatalf("RefusalMessage() = %q, %v; want %q, %v", message, ok, tt.wantLine, tt.wantOk)
+			}
+		})
 	}
 }

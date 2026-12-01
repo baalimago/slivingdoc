@@ -41,7 +41,9 @@ the code and fix the doc in the same change (see
   retention (`--retained-checkpoints`), and generation-fenced cleanup.
 - **[cli.md](./cli.md)**: `main.go`, `cli.Run` and the `cmd/serve`,
   `pull`, `commit`, `status`, `log`, `login`, `logout`, `space`, `version` commands, `app.Setup` to `Runtime`, the
-  shutdown path, the CLI report and colour, `DEBUG_PERF`.
+  shutdown path, the CLI report and colour, `DEBUG_PERF`, and the JSONL
+  query mode (`-json`): the command matrix, the records, and the
+  error-record message rule.
 - **[tui.md](./tui.md)**: the terminal presentation shared by every
   command (`internal/tui`): palette, marks, columns, the progress spinner,
   the table picker, the home screen, and what stays plain for scripts.
@@ -49,8 +51,9 @@ the code and fix the doc in the same change (see
   (the browser device flow and the account key, `internal/sitelogin`),
   the credentials file and default spaces (`internal/credentials`),
   minted space tokens, and `--storage auto|hosted|s3`: which store and
-  credential a process picks, the hosts a key or token may reach, and
-  the login's threat model.
+  credential a process picks, the paged space listing and its
+  `space.list` record, the hosts a key or token may reach, and the
+  login's threat model.
 - **[mcp-server.md](./mcp-server.md)**: the two MCP tools, schemas and
   descriptions, `decodePull`/`decodeCommit`, success and error shaping,
   instructions, `mcpReqID` logging, SDK log demotion.
@@ -94,7 +97,8 @@ the code and fix the doc in the same change (see
   it, where it sits in the order, and what it refuses).
 - **[errors.md](./errors.md)**: the error taxonomy from storage and Git
   up to the tool result and the CLI exit code: codes, retryability,
-  reason and action tokens, redaction, strict JSON rejections.
+  reason and action tokens, redaction, strict JSON rejections, and the
+  message a JSON error record carries.
 - **[logging.md](./logging.md)**: `slog` setup, per-module levels,
   `LOG_LEVEL`, request correlation through `notebook.WithLogger`, the
   SDK logger.

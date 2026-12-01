@@ -518,12 +518,38 @@ func TestReleaseBinaryCommandSurface(t *testing.T) {
 		// wantStdout are substrings the command must print; a refusal must
 		// still name both commands so the caller can correct the line.
 		wantStdout []string
+		// wantStderr are substrings a refused command must print, and
+		// wantEmptyStdout requires its stdout to be empty: a JSONL refusal
+		// is one record on stderr and nothing on stdout (J1).
+		wantStderr      []string
+		wantEmptyStdout bool
 	}{
 		{name: "version shortcut", args: []string{"v"}, wantStdout: []string{"slivingdoc " + releaseTestVersion}},
 		{name: "serve help", args: []string{"serve", "-h"}, wantStdout: []string{"--bucket", "--retained-checkpoints", "workspaces.json"}},
 		{name: "serve shortcut help", args: []string{"s", "-h"}, wantStdout: []string{"--bucket"}},
 		{name: "no command", wantCode: 1, wantStdout: []string{"serve", "version"}},
 		{name: "unknown command", args: []string{"frobnicate"}, wantCode: 1, wantStdout: []string{"serve", "version"}},
+		// The documented JSON query surface, without live storage: one
+		// result record on stdout, one refusal record on stderr, and the
+		// help naming the same matrix architecture/cli.md documents.
+		{
+			name: "json version", args: []string{"-json", "version"},
+			wantStdout: []string{"{\"type\":\"version\",\"schema_version\":1,\"version\":\"" + releaseTestVersion + "\"}"},
+		},
+		{
+			name: "json help names the contract", args: []string{"-json", "-h"},
+			wantStdout: []string{"space.list", "--json", "--page-size", "refuse -json"},
+		},
+		{
+			name: "json serve refuses", args: []string{"-json", "serve"}, wantCode: 1,
+			wantStderr:      []string{"{\"type\":\"error\",\"schema_version\":1,\"code\":\"UNSUPPORTED_OUTPUT\""},
+			wantEmptyStdout: true,
+		},
+		{
+			name: "json page refusal names the rule", args: []string{"-json", "space", "--page", "0"}, wantCode: 1,
+			wantStderr:      []string{"\"code\":\"INVALID_ARGUMENT\"", `"message":"page must be at least 1"`},
+			wantEmptyStdout: true,
+		},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			t.Parallel()
@@ -538,6 +564,14 @@ func TestReleaseBinaryCommandSurface(t *testing.T) {
 				if !strings.Contains(stdout, want) {
 					t.Fatalf("%v stdout = %q, want it to contain %q", row.args, stdout, want)
 				}
+			}
+			for _, want := range row.wantStderr {
+				if !strings.Contains(stderr, want) {
+					t.Fatalf("%v stderr = %q, want it to contain %q", row.args, stderr, want)
+				}
+			}
+			if row.wantEmptyStdout && stdout != "" {
+				t.Fatalf("%v stdout = %q, want a refusal with an empty stdout", row.args, stdout)
 			}
 		})
 	}

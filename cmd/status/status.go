@@ -60,6 +60,14 @@ func (c *command) Run(ctx context.Context) error {
 		path = c.runtime.NotebookDirectory()
 	}
 	st, err := c.runtime.Status(ctx, path)
+	if app.JSONOutput(c.opts) {
+		if err != nil {
+			// The router projects the normalized error record; a presenter
+			// never writes a partial result and never marshals a cause.
+			return err
+		}
+		return app.ReportStatusJSON(c.opts.Out(), st, path, c.runtime.Target())
+	}
 	return app.ReportStatus(c.opts.Out(), st, err, path, c.runtime.Target(), c.runtime.SpaceSource(), c.opts.Env, c.runtime.ReadOnlyPaths(), c.runtime.WritablePaths())
 }
 
@@ -82,6 +90,10 @@ next pull or commit repairs it.
 A notebook directory that already pulled a notebook remembers its target,
 hosted or S3, so status there needs no target flag, and it reports the
 source of a target the directory remembered.
+
+With -json, prints one {"type":"status","schema_version":1,...} record on
+stdout instead of this report; 'slivingdoc -h' names every command that
+takes -json.
 
 Takes the same flags as pull.
 

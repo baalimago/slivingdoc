@@ -61,7 +61,7 @@ func (c *command) Help() string { return helpText }
 func (c *command) Setup(context.Context) error {
 	sub, path, err := app.EncryptArgs(c.flagset, c.opts.Cwd)
 	if err != nil {
-		return fmt.Errorf("encrypt: %w", err)
+		return app.Prefixed("encrypt", err)
 	}
 	if sub == "" {
 		return fmt.Errorf("encrypt: a subcommand is required: %s", subcommandList())
@@ -70,7 +70,7 @@ func (c *command) Setup(context.Context) error {
 		return fmt.Errorf("encrypt: %q is not an encrypt subcommand; use %s", sub, subcommandList())
 	}
 	if err := c.record.Validate(sub); err != nil {
-		return fmt.Errorf("encrypt: %w", err)
+		return app.Prefixed("encrypt", err)
 	}
 	runtime, err := app.Setup(c.engine, c.flags, c.opts.WithAssociation(path))
 	if err != nil {

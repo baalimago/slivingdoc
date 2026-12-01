@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/baalimago/slivingdoc/internal/git"
@@ -34,8 +35,18 @@ func OperationPath(fs *flag.FlagSet, cwd string) (string, error) {
 	case 1:
 		return resolvePath(cwd, positionals[0])
 	default:
-		return "", fmt.Errorf("at most one notebook path argument is accepted, got %d", len(positionals))
+		return "", Refuse("at most one notebook path argument is accepted, got %d", len(positionals))
 	}
+}
+
+// Prefixed wraps a failure in the command's name the way text mode has always
+// printed it. An authored refusal stays a refusal, so a record carries the
+// same line (J8); every other failure keeps the ordinary wrap.
+func Prefixed(name string, err error) error {
+	if refusal, ok := err.(*Refusal); ok {
+		return Refuse("%s: %s", name, refusal.Line)
+	}
+	return fmt.Errorf("%s: %w", name, err)
 }
 
 // OperationSetup is the startup every path-taking command performs: resolve
@@ -47,7 +58,7 @@ func OperationPath(fs *flag.FlagSet, cwd string) (string, error) {
 func OperationSetup(name string, fs *flag.FlagSet, engine git.Engine, flags *Flags, opts ProcessOptions) (string, *Runtime, error) {
 	path, err := OperationPath(fs, opts.Cwd)
 	if err != nil {
-		return "", nil, fmt.Errorf("%s: %w", name, err)
+		return "", nil, Prefixed(name, err)
 	}
 	runtime, err := Setup(engine, flags, opts.WithAssociation(path))
 	if err != nil {
@@ -186,6 +197,33 @@ func Report(out io.Writer, result notebook.Result, err error, path string, env [
 	return reportError(out, err, p, readOnly, writable)
 }
 
+// Operation names the record a JSONL process writes for a finished pull or
+// commit (README J2).
+type Operation string
+
+const (
+	OperationPull   Operation = "pull"
+	OperationCommit Operation = "commit"
+)
+
+// OperationResult is the pull and commit record: the fields of the MCP
+// success object under the `type` and `schema_version` header every JSONL
+// record carries, so one decoder reads every record (README J1, J2).
+type OperationResult struct {
+	Type          string `json:"type"`
+	SchemaVersion int    `json:"schema_version"`
+	*mcp.SuccessInfo
+}
+
+// ReportOperationJSON writes a finished pull or commit as its `pull` or
+// `commit` record, or the error of writing it.
+func ReportOperationJSON(out io.Writer, op Operation, result notebook.Result, path string, readOnly, writable []string) error {
+	info := mcp.MapSuccess(result, path)
+	info.ReadOnly = readOnly
+	info.Writable = writable
+	return WriteJSONLine(out, OperationResult{Type: string(op), SchemaVersion: jsonSchemaVersion, SuccessInfo: info})
+}
+
 // RefusalLine renders one error as the single line a refused command prints.
 // A domain error leads with its stable code and reason, so a script can branch
 // on the same tokens the operation report carries; any other error prints its
@@ -197,6 +235,66 @@ func RefusalLine(err error) string {
 	}
 	te, _ := mcp.MapError(err)
 	return te.Code + statusSeparator + te.Reason + "  " + te.Message
+}
+
+// Refusal is an authored, caller-safe command refusal: one line that names the
+// fix and carries no cause, credential, or command line.
+type Refusal struct{ Line string }
+
+func (r *Refusal) Error() string { return r.Line }
+
+// Refuse declares the authored refusal line for a failure a caller can fix.
+// The line is the one text mode writes, so a JSON record carries it as its
+// message instead of re-deriving a reason from the failure (J8).
+func Refuse(format string, args ...any) *Refusal {
+	return &Refusal{Line: fmt.Sprintf(format, args...)}
+}
+
+// Refuser is a flag value that declares the rule it refused, so neither text
+// mode nor a record has to echo the value the caller passed.
+type Refuser interface{ Refusal() error }
+
+// RefusalMessage reports the record message for err and whether err is an
+// authored refusal; ok is false for any error that carries a cause.
+//
+// The message is the line text mode writes for the same failure: a domain
+// error's stable code, reason and message, or the line a command declared with
+// Refuse. A wrapper is not a refusal — it would add text of its own, and any
+// error that carries a cause belongs to the placeholder — and neither is a
+// line that is empty or carries a newline, an ANSI escape or another control
+// character. The caller keeps its own code either way (J8).
+func RefusalMessage(err error) (message string, ok bool) {
+	if err == nil {
+		return "", false
+	}
+	// Only the refusal itself is one: an outer wrapper would add text text
+	// mode prints beside the refusal, and a domain error with a cause is a
+	// cause-carrying failure whose cause never reaches a record (J8).
+	if domain, direct := err.(*notebook.Error); direct {
+		if domain.Cause != nil {
+			return "", false
+		}
+		return recordLine(RefusalLine(domain))
+	}
+	if refusal, declared := err.(*Refusal); declared {
+		return recordLine(refusal.Line)
+	}
+	return "", false
+}
+
+// recordLine reports a refusal line as a record message when it is
+// cause-free: never empty and free of newlines, ANSI escapes and every other
+// control character (J8).
+func recordLine(line string) (string, bool) {
+	if line == "" {
+		return "", false
+	}
+	for _, r := range line {
+		if unicode.IsControl(r) {
+			return "", false
+		}
+	}
+	return line, true
 }
 
 // reportError renders a domain error and returns its terse category; an

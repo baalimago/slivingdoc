@@ -246,7 +246,7 @@ func EncryptArgs(fs *flag.FlagSet, cwd string) (EncryptSubcommand, string, error
 		return command, "", nil
 	}
 	if len(positionals) > 2 {
-		return "", "", fmt.Errorf("at most one notebook path argument is accepted, got %d", len(positionals)-1)
+		return "", "", Refuse("at most one notebook path argument is accepted, got %d", len(positionals)-1)
 	}
 	path, err := resolvePath(cwd, positionals[1])
 	if err != nil {
@@ -266,9 +266,11 @@ func (r *Runtime) NotebookPath(path string) string { return r.resolve(path) }
 // The process keyring). The one-shot pull and commit commands call it before
 // they start, because the operation reports KEY_REQUIRED without a secret. A
 // process whose stdin and stderr are not terminals asks nothing, so a script
-// and an MCP server keep that refusal.
+// and an MCP server keep that refusal, and neither does a JSONL process: its
+// stderr carries normalized records only, so a prompt would break the stream
+// (README J1, J4).
 func (r *Runtime) AskForSecret(ctx context.Context) error {
-	if r.p.terminal != OnTerminal {
+	if r.p.jsonOutput || r.p.terminal != OnTerminal {
 		return nil
 	}
 	return r.svc.AskForSecret(ctx, func() ([]byte, error) {

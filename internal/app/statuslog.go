@@ -1,6 +1,7 @@
 package app
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"strings"
@@ -9,6 +10,128 @@ import (
 	"github.com/baalimago/slivingdoc/internal/notebook"
 	"github.com/baalimago/slivingdoc/internal/tui"
 )
+
+// jsonSchemaVersion is the version of the JSON result records. Field names,
+// types, and this value are stable within one version (worklog: Router-wide
+// JSON query output, J2).
+const jsonSchemaVersion = 1
+
+// StatusResult is the status query result: every machine-readable fact of a
+// notebook's local view, with an explicit field for each and an always
+// non-nil Changes array (J2, J6).
+type StatusResult struct {
+	Type          string       `json:"type"`
+	SchemaVersion int          `json:"schema_version"`
+	Path          string       `json:"path"`
+	Target        string       `json:"target"`
+	Generation    uint64       `json:"generation"`
+	Pulled        bool         `json:"pulled"`
+	Recovery      bool         `json:"recovery_required"`
+	Changes       []ChangeItem `json:"changes"`
+}
+
+// LogResult is the log query result: the publications this machine holds,
+// newest first, and whether older ones exist (J2).
+type LogResult struct {
+	Type          string    `json:"type"`
+	SchemaVersion int       `json:"schema_version"`
+	Path          string    `json:"path"`
+	Entries       []LogItem `json:"entries"`
+	HasMore       bool      `json:"has_more"`
+}
+
+// ChangeItem is one file that differs from the accepted state.
+type ChangeItem struct {
+	Path       string `json:"path"`
+	Kind       string `json:"kind"`
+	Insertions int    `json:"insertions"`
+	Deletions  int    `json:"deletions"`
+}
+
+// LogItem is one accepted publication.
+type LogItem struct {
+	Message string `json:"message"`
+}
+
+// JSONOutput reports whether the router selected JSONL output. app cannot
+// import cli, so the router hands the mode over as a plain int on
+// ProcessOptions; every presenter reads it through this one helper.
+func JSONOutput(opts ProcessOptions) bool { return opts.Output != 0 }
+
+// WriteJSONLine writes record as one compact JSON object followed by one
+// newline, the JSONL shape every query result and router record has. It
+// returns the encoding or write failure it hit, so a caller never claims
+// success after a partial record (J1).
+func WriteJSONLine(out io.Writer, record any) error {
+	data, err := json.Marshal(record)
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+	for len(data) > 0 {
+		n, err := out.Write(data)
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return io.ErrShortWrite
+		}
+		data = data[n:]
+	}
+	return nil
+}
+
+// ReportStatusJSON writes the status query result, or the error of writing
+// it. The typed record carries the same facts the text report shows, with an
+// empty Changes array when the directory has none and in recovery mode. A
+// domain refusal never reaches this presenter: the command returns it to the
+// router, which writes the normalized error record instead (J2, J6).
+func ReportStatusJSON(out io.Writer, st notebook.Status, path, target string) error {
+	changes := make([]ChangeItem, 0, len(st.Changes))
+	for _, c := range st.Changes {
+		changes = append(changes, ChangeItem{Path: c.Path, Kind: string(c.Kind), Insertions: c.Insertions, Deletions: c.Deletions})
+	}
+	return WriteJSONLine(out, StatusResult{
+		Type:          "status",
+		SchemaVersion: jsonSchemaVersion,
+		Path:          path,
+		Target:        target,
+		Generation:    st.Generation,
+		Pulled:        st.Pulled,
+		Recovery:      st.RecoveryRequired,
+		Changes:       changes,
+	})
+}
+
+// ReportLogJSON writes the log query result, or the error of writing it. The
+// entries keep the newest-first order of the history and carry the complete
+// message, with control characters a publication may hold painted out so no
+// raw escape reaches the caller; the truncation fact becomes has_more (J2).
+func ReportLogJSON(out io.Writer, h notebook.History, path string) error {
+	entries := make([]LogItem, 0, len(h.Entries))
+	for _, e := range h.Entries {
+		entries = append(entries, LogItem{Message: plainLogMessage(e.Message)})
+	}
+	return WriteJSONLine(out, LogResult{
+		Type:          "log",
+		SchemaVersion: jsonSchemaVersion,
+		Path:          path,
+		Entries:       entries,
+		HasMore:       h.More,
+	})
+}
+
+// plainLogMessage drops the control characters a publication message may
+// carry while keeping its lines: the JSON record is read by machines that
+// must never receive a raw terminal escape.
+func plainLogMessage(message string) string {
+	return strings.Map(func(r rune) rune {
+		if r != '\n' && unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, message)
+}
 
 // ReportStatus prints the status of the notebook at path and returns nil, or
 // renders a domain error like Report does. source is the setting that named

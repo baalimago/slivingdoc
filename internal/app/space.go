@@ -1,6 +1,7 @@
 package app
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"flag"
@@ -9,6 +10,7 @@ import (
 	"net/http"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -29,6 +31,10 @@ type SpaceFlags struct {
 	profile   stringFlag
 	prefix    stringFlag
 	pathStyle boolFlag
+	// page and pageSize paginate a listing: they are always one-based and
+	// positive, and they apply to no other space operation (J5).
+	page     pageFlag
+	pageSize pageFlag
 }
 
 // NewSpaceFlags returns an unbound space flag holder.
@@ -42,11 +48,91 @@ func (f *SpaceFlags) Bind(fs *flag.FlagSet) {
 	fs.Var(&f.profile, "profile", "AWS shared-config profile (S3 only)")
 	fs.Var(&f.pathStyle, "path-style", "force S3 path-style addressing")
 	fs.Var(&f.prefix, "prefix", "notebook prefix inside an S3 bucket")
+	f.page.name = "page"
+	f.pageSize.name = "page-size"
+	fs.Var(&f.page, "page", "one-based page of a listing (default 1)")
+	fs.Var(&f.pageSize, "page-size", "rows per page of a listing (default 50)")
 }
 
 func (f *SpaceFlags) regionSet() bool    { return f.region.set }
 func (f *SpaceFlags) pathStyleSet() bool { return f.pathStyle.set }
 func (f *SpaceFlags) profileSet() bool   { return f.profile.set }
+
+// spaceDefaultPageSize is the rows one listing page returns when --page-size
+// is absent (J5).
+const spaceDefaultPageSize = 50
+
+// pageFlag is one --page or --page-size value. A page is one-based and a page
+// size counts rows, so a value below one is not an argument the flag package
+// accepts: it is refused while the flags are parsed, before setup resolves a
+// backend (J5).
+type pageFlag struct {
+	// name is the flag the value belongs to, so the rule it declares names
+	// page or page-size rather than repeating one wording for both.
+	name  string
+	value int
+	set   bool
+	// refused is the rule the last rejection declared, which the router reads
+	// through Refusal (J8).
+	refused error
+}
+
+func (f *pageFlag) String() string { return strconv.Itoa(f.value) }
+func (f *pageFlag) Set(s string) error {
+	n, err := parseUnsigned(s)
+	if err == nil && n < 1 {
+		err = errors.New("must be at least 1")
+	}
+	if err != nil {
+		// The rule names the bound and never the value the caller passed, so
+		// a record can carry it as its message (J8). Text mode keeps the
+		// parser's own line.
+		f.refused = Refuse("%s must be at least 1", f.name)
+		return err
+	}
+	f.value = n
+	f.set = true
+	f.refused = nil
+	return nil
+}
+
+// Refusal reports the rule the flag refused, so the router writes it as the
+// record's message instead of the flag parser's text, which echoes the
+// rejected value and the `-h` hint (J8).
+func (f *pageFlag) Refusal() error { return f.refused }
+
+// validateSpacePage refuses a page or page size below one, before any backend
+// is resolved or listed. The flags refuse the same values while they are
+// parsed; this guard covers a caller that builds the values itself, and the
+// exported SpaceList (SpaceList.1, J5).
+func validateSpacePage(page, pageSize int) error {
+	if page < 1 {
+		return errors.New("page must be at least 1")
+	}
+	if pageSize < 1 {
+		return errors.New("page-size must be at least 1")
+	}
+	return nil
+}
+
+// spacePageFlags resolves the requested page from the flags alone. A text
+// listing is paginated only when one of the flags is present, so an unpaged
+// listing keeps its complete output and its picker (J5, J7); a JSON listing
+// always pages, because its record carries the window it describes.
+func spacePageFlags(f *SpaceFlags) (page, pageSize int, paginating bool) {
+	page, pageSize = 1, spaceDefaultPageSize
+	if f.page.set {
+		page = f.page.value
+	}
+	if f.pageSize.set {
+		pageSize = f.pageSize.value
+	}
+	return page, pageSize, f.page.set || f.pageSize.set
+}
+
+// errJSONSelection refuses a positional space operation in JSON mode: JSON
+// output lists, and never creates a target or changes the default (J4).
+var errJSONSelection = Refuse("space: -json is supported for query commands and pull or commit")
 
 // SpaceHeader is the identity one backend's group header names. Endpoint
 // is the value --endpoint accepts; Account is the hosted login's account.
@@ -59,9 +145,9 @@ type SpaceHeader struct {
 	Account  string
 }
 
-// SpaceRow is one listed target. A recorded or default target the listing
+// spaceRow is one listed target. A recorded or default target the listing
 // did not return stays visible with Reachable false.
-type SpaceRow struct {
+type spaceRow struct {
 	Name        string
 	Owner       string
 	Access      credentials.Access
@@ -73,8 +159,8 @@ type SpaceRow struct {
 type spaceBackend interface {
 	Kind() settings.Kind
 	Header() SpaceHeader
-	List(ctx context.Context) ([]SpaceRow, error)
-	Create(ctx context.Context, name string) (SpaceRow, error)
+	List(ctx context.Context) ([]spaceRow, error)
+	Create(ctx context.Context, name string) (spaceRow, error)
 	// Default is the backend's active default, which only the global S3
 	// default can carry when it exists.
 	Default() (settings.Target, bool)
@@ -150,6 +236,12 @@ type Space struct {
 	explicit string
 	mode     spaceMode
 	name     string
+	// page and pageSize are the requested listing window; paginating reports
+	// whether a flag asked for a window, so an unpaged listing stays complete
+	// and interactive (J5, J7).
+	page       int
+	pageSize   int
+	paginating bool
 	// storageSet, endpointSet, and the s3 settings record which flags
 	// selected the backend, so a create's follow-up hint repeats them.
 	storageSet   bool
@@ -179,7 +271,7 @@ type Space struct {
 type spaceChoice struct {
 	backend     spaceBackend
 	header      SpaceHeader
-	row         SpaceRow
+	row         spaceRow
 	defaultName string
 	create      bool
 }
@@ -203,6 +295,18 @@ func PrepareSpace(f *SpaceFlags, args []string, opts ProcessOptions) (*Space, er
 	mode, name, err := parseSpaceArgs(args)
 	if err != nil {
 		return nil, err
+	}
+	page, pageSize, paginating := spacePageFlags(f)
+	if mode != spaceListMode {
+		// A page window describes one listing: it never names a target and
+		// never creates one. JSON output is a listing only, whichever words
+		// follow the command (J4, J5).
+		if JSONOutput(opts) {
+			return nil, errJSONSelection
+		}
+		if paginating {
+			return nil, Refuse("space: --page and --page-size page a listing; give no name and no 'new'")
+		}
 	}
 	env := environ(opts.Env)
 	storageMode, err := parseStorageMode(resolveString(&f.storage, env["SLIVINGDOC_STORAGE"], string(storageAuto)))
@@ -233,6 +337,7 @@ func PrepareSpace(f *SpaceFlags, args []string, opts ProcessOptions) (*Space, er
 	s := &Space{
 		opts: opts, file: file, stored: stored, logins: stored.Logins(),
 		explicit: explicit, mode: mode, name: name, s3: s3Settings,
+		page: page, pageSize: pageSize, paginating: paginating,
 		storageSet: f.storage.set, endpointSet: f.endpoint.set,
 		regionSet: f.region.set, profileSet: f.profile.set,
 		pathStyleSet: f.pathStyle.set, prefixSet: f.prefix.set,
@@ -293,7 +398,7 @@ func (s *Space) resolveBackends(f *SpaceFlags, env map[string]string, mode stora
 	inputs := storageInputs{goos: runtime.GOOS, now: time.Now()}
 	if mode == storageHosted {
 		if name, ok := hostedS3Flag(f); ok {
-			return fmt.Errorf("space: %s names an S3 store, and the backend is hosted; remove it or pass --storage s3", name)
+			return Refuse("space: %s names an S3 store, and the backend is hosted; remove it or pass --storage s3", name)
 		}
 	}
 	logins, endpointLogin, err := s.chooseLogins(mode)
@@ -302,7 +407,7 @@ func (s *Space) resolveBackends(f *SpaceFlags, env map[string]string, mode stora
 	}
 	if endpointLogin && mode == storageAuto {
 		if name, ok := hostedS3Flag(f); ok {
-			return fmt.Errorf("space: %s names an S3 store, and --endpoint selects hosted storage; remove it or use an S3 endpoint", name)
+			return Refuse("space: %s names an S3 store, and --endpoint selects hosted storage; remove it or use an S3 endpoint", name)
 		}
 	}
 	if s.mode == spaceCreateMode {
@@ -318,7 +423,7 @@ func (s *Space) resolveBackends(f *SpaceFlags, env map[string]string, mode stora
 		}
 	}
 	if mode == storageHosted && !slices.ContainsFunc(logins, func(l credentials.Login) bool { return l.Usable(inputs.now) == nil }) {
-		return errors.New("space: the stored login expired; run 'slivingdoc login' again")
+		return Refuse("space: the stored login expired; run 'slivingdoc login' again")
 	}
 	for _, login := range logins {
 		backend, err := s.hosted(login)
@@ -350,7 +455,7 @@ func (s *Space) command() string {
 }
 
 func noBackendRefusal(command string) error {
-	return fmt.Errorf("%s: no backend is reachable; run 'slivingdoc login' for hosted storage, or set an AWS profile or endpoint for S3", command)
+	return Refuse("%s: no backend is reachable; run 'slivingdoc login' for hosted storage, or set an AWS profile or endpoint for S3", command)
 }
 
 // chooseLogins selects the stored logins the command uses. --endpoint
@@ -380,9 +485,9 @@ func (s *Space) chooseLogins(mode storageMode) (logins []credentials.Login, endp
 
 func (s *Space) hostedRefusal() error {
 	if s.explicit != "" {
-		return fmt.Errorf("%s: --storage hosted needs a stored login for %s; run 'slivingdoc login'", s.command(), s.explicit)
+		return Refuse("%s: --storage hosted needs a stored login for %s; run 'slivingdoc login'", s.command(), s.explicit)
 	}
-	return fmt.Errorf("%s: --storage hosted needs a stored login; run 'slivingdoc login'", s.command())
+	return Refuse("%s: --storage hosted needs a stored login; run 'slivingdoc login'", s.command())
 }
 
 // s3Selected says whether the listing includes an S3 group. In auto the
@@ -632,10 +737,12 @@ func (h SpaceHeader) storeKey() settings.StoreKey {
 func (s *Space) s3IdentityRefusal(id s3Identity, err error) error {
 	if errors.Is(err, s3store.ErrProfileNotFound) {
 		if id.cfg.Profile != "" {
-			return fmt.Errorf("%s: no AWS profile named %s; check ~/.aws/config", s.command(), id.cfg.Profile)
+			return Refuse("%s: no AWS profile named %s; check ~/.aws/config", s.command(), id.cfg.Profile)
 		}
-		return fmt.Errorf("%s: no AWS profile is selected; check ~/.aws/config", s.command())
+		return Refuse("%s: no AWS profile is selected; check ~/.aws/config", s.command())
 	}
+	// The identity's own words are a cause, so this line keeps the router's
+	// placeholder instead of reaching a record (J8).
 	return fmt.Errorf("%s: cannot use the S3 identity endpoint=%s, region=%s, profile=%s: %s; check the profile, region, and endpoint",
 		s.command(), endpointDisplay(id.cfg.Endpoint), regionDefault(id.cfg.Region), profileDisplay(id.cfg.Profile), mcp.Redact(err.Error()))
 }
@@ -725,7 +832,7 @@ func (s *Space) create(ctx context.Context) error {
 
 // printCreated writes the one create line the non-interactive path and the
 // picker share.
-func (s *Space) printCreated(header SpaceHeader, row SpaceRow) {
+func (s *Space) printCreated(header SpaceHeader, row spaceRow) {
 	out, so := s.opts.Out(), s.opts.outStyle()
 	if header.Kind == settings.KindS3 {
 		detail := fmt.Sprintf("endpoint=%s, region=%s, profile=%s", endpointDisplay(header.Endpoint), header.Region, profileDisplay(header.Profile))
@@ -785,11 +892,19 @@ func (s *Space) createHintParts() []string {
 
 // list renders every backend's group, the default marked, and hints for a
 // degraded or unreachable identity. On a terminal it offers the same rows
-// in the picker, with a create row after each backend.
+// in the picker, with a create row after each backend. A requested page
+// replaces the picker with that one window, and JSON mode writes the
+// space.list record instead of any table (J4, J5).
 func (s *Space) list(ctx context.Context) error {
+	if JSONOutput(s.opts) {
+		return s.listJSON(ctx)
+	}
 	groups, err := s.listing(ctx)
 	if err != nil {
 		return err
+	}
+	if s.paginating {
+		return s.listPage(groups)
 	}
 	if s.opts.pickable() == OnTerminal {
 		s.hints(groups)
@@ -803,6 +918,37 @@ func (s *Space) list(ctx context.Context) error {
 		return nil
 	}
 	s.render(groups)
+	s.hints(groups)
+	return nil
+}
+
+// listJSON writes the space.list record for the requested page. It never
+// opens the picker, reads stdin, or prints a table, and a backend that could
+// not be listed becomes one normalized warning on stderr beside the record
+// (J1, J4).
+func (s *Space) listJSON(ctx context.Context) error {
+	result, err := s.SpaceList(ctx, s.page, s.pageSize)
+	if err != nil {
+		return err
+	}
+	if s.listingFailed {
+		warning := spaceListWarning{
+			Type: "warning", SchemaVersion: jsonSchemaVersion, Code: "LISTING_INCOMPLETE",
+			Message: "a backend could not be listed; its default and remembered targets are marked unreachable",
+		}
+		if err := WriteJSONLine(s.opts.ErrOut(), warning); err != nil {
+			return err
+		}
+	}
+	return WriteJSONLine(s.opts.Out(), result)
+}
+
+// listPage writes one window of the plain listing. A page is a
+// non-interactive listing, so it never offers the picker, and the hints keep
+// explaining a degraded or unreachable identity on stderr (J5, J7).
+func (s *Space) listPage(groups []spaceGroup) error {
+	window, paged := spacePage(groups, s.page, s.pageSize)
+	s.renderPage(window, paged)
 	s.hints(groups)
 	return nil
 }
@@ -916,7 +1062,7 @@ func (s *Space) promptName(ctx context.Context, kind settings.Kind) (string, boo
 // refresh replaces the created row with the backend's fresh answer when
 // it can. The table is decoration after a create: its failure never turns
 // a created target into a reported failure.
-func (s *Space) refresh(ctx context.Context, backend spaceBackend, row *SpaceRow) {
+func (s *Space) refresh(ctx context.Context, backend spaceBackend, row *spaceRow) {
 	rows, err := backend.List(ctx)
 	if err != nil {
 		return
@@ -1015,7 +1161,7 @@ func ambiguousRefusal(name string, candidates []spaceCandidate) error {
 
 // printDefault writes the backend's own default line, which names a space or
 // a bucket.
-func (s *Space) printDefault(header SpaceHeader, row SpaceRow) {
+func (s *Space) printDefault(header SpaceHeader, row spaceRow) {
 	so := s.opts.outStyle()
 	if header.Kind == settings.KindS3 {
 		detail := fmt.Sprintf("endpoint=%s, region=%s, profile=%s", endpointDisplay(header.Endpoint), header.Region, profileDisplay(header.Profile))
@@ -1094,11 +1240,11 @@ func (s *Space) orphanGroup() *spaceGroup {
 	if len(orphans) == 0 {
 		return nil
 	}
-	rows := make([]SpaceRow, 0, len(orphans))
+	rows := make([]spaceRow, 0, len(orphans))
 	for name, dirs := range orphans {
-		rows = append(rows, SpaceRow{Name: name, Directories: dirs})
+		rows = append(rows, spaceRow{Name: name, Directories: dirs})
 	}
-	slices.SortFunc(rows, func(a, b SpaceRow) int { return strings.Compare(a.Name, b.Name) })
+	slices.SortFunc(rows, func(a, b spaceRow) int { return strings.Compare(a.Name, b.Name) })
 	slices.Sort(hints)
 	return &spaceGroup{
 		header: SpaceHeader{Kind: settings.KindHosted, Endpoint: "(no stored login)", Account: "—"},
@@ -1117,7 +1263,7 @@ func (s *Space) reached(target settings.Target) bool {
 type spaceGroup struct {
 	backend     spaceBackend
 	header      SpaceHeader
-	rows        []SpaceRow
+	rows        []spaceRow
 	defaultName string
 	hasDefault  bool
 	hints       []string
@@ -1127,7 +1273,7 @@ type spaceGroup struct {
 type spaceCandidate struct {
 	backend spaceBackend
 	header  SpaceHeader
-	row     SpaceRow
+	row     spaceRow
 }
 
 // spaceListError carries the sanitized hints of a listing. A failed
@@ -1176,7 +1322,7 @@ func (h *s3Space) HasDefault() bool { return len(h.s.set.Defaults()) > 0 }
 // List reads the buckets of one identity and adds the configured default
 // and the recorded targets the answer did not return, marked unreachable
 // so a binding stays visible.
-func (h *s3Space) List(ctx context.Context) ([]SpaceRow, error) {
+func (h *s3Space) List(ctx context.Context) ([]spaceRow, error) {
 	if h.admin == nil {
 		return h.degraded(h.buildHint())
 	}
@@ -1192,7 +1338,7 @@ func (h *s3Space) List(ctx context.Context) ([]SpaceRow, error) {
 	if err != nil {
 		return h.degraded(h.listHint(err))
 	}
-	rows := make([]SpaceRow, 0, len(buckets))
+	rows := make([]spaceRow, 0, len(buckets))
 	listed := make(map[string]bool, len(buckets))
 	for _, bucket := range buckets {
 		listed[bucket.Name] = true
@@ -1216,25 +1362,25 @@ func (h *s3Space) List(ctx context.Context) ([]SpaceRow, error) {
 
 // Create makes one bucket on the identity the flags selected. It returns
 // the one line an operator can act on for each refusal.
-func (h *s3Space) Create(ctx context.Context, name string) (SpaceRow, error) {
+func (h *s3Space) Create(ctx context.Context, name string) (spaceRow, error) {
 	if h.admin == nil {
-		return SpaceRow{}, fmt.Errorf("space new: cannot use the S3 identity %s: %s; check the profile, region, and endpoint",
+		return spaceRow{}, fmt.Errorf("space new: cannot use the S3 identity %s: %s; check the profile, region, and endpoint",
 			h.identityName(), mcp.Redact(h.buildErr.Error()))
 	}
 	err := h.admin.CreateBucket(ctx, name)
 	switch {
 	case err == nil:
-		return SpaceRow{Name: name, Reachable: true}, nil
+		return spaceRow{Name: name, Reachable: true}, nil
 	case errors.Is(err, s3store.ErrBucketOwned):
-		return SpaceRow{}, fmt.Errorf("space new: bucket %s already exists and this account owns it; run 'slivingdoc space%s %s' to use it", name, h.s.createHint(), name)
+		return spaceRow{}, fmt.Errorf("space new: bucket %s already exists and this account owns it; run 'slivingdoc space%s %s' to use it", name, h.s.createHint(), name)
 	case errors.Is(err, s3store.ErrBucketExists):
-		return SpaceRow{}, fmt.Errorf("space new: bucket %s already exists in another account; choose another name", name)
+		return spaceRow{}, fmt.Errorf("space new: bucket %s already exists in another account; choose another name", name)
 	case errors.Is(err, storage.ErrAccessDenied):
-		return SpaceRow{}, errors.New("space new: this login may not create a bucket (s3:CreateBucket is denied); check the profile or endpoint")
+		return spaceRow{}, errors.New("space new: this login may not create a bucket (s3:CreateBucket is denied); check the profile or endpoint")
 	case errors.Is(err, storage.ErrTransport):
-		return SpaceRow{}, fmt.Errorf("space new: could not create bucket %s; try again later", name)
+		return spaceRow{}, fmt.Errorf("space new: could not create bucket %s; try again later", name)
 	default:
-		return SpaceRow{}, fmt.Errorf("space new: %s", mcp.Redact(err.Error()))
+		return spaceRow{}, fmt.Errorf("space new: %s", mcp.Redact(err.Error()))
 	}
 }
 
@@ -1331,8 +1477,8 @@ func (h *s3Space) unlisted(listed map[string]bool) []string {
 
 // degraded is a failed identity's answer: its default and recorded targets
 // with the one hint that says why they could not be listed.
-func (h *s3Space) degraded(hint string) ([]SpaceRow, error) {
-	var rows []SpaceRow
+func (h *s3Space) degraded(hint string) ([]spaceRow, error) {
+	var rows []spaceRow
 	seen := make(map[string]bool)
 	add := func(name string) {
 		if name == "" || seen[name] {
@@ -1351,8 +1497,8 @@ func (h *s3Space) degraded(hint string) ([]SpaceRow, error) {
 	return rows, &spaceListError{failed: true, hints: []string{hint}}
 }
 
-func (h *s3Space) row(name string, reachable bool) SpaceRow {
-	return SpaceRow{Name: name, Directories: h.directories(name), Reachable: reachable}
+func (h *s3Space) row(name string, reachable bool) spaceRow {
+	return spaceRow{Name: name, Directories: h.directories(name), Reachable: reachable}
 }
 
 // directories are the directories whose record names the bucket and every
@@ -1434,7 +1580,7 @@ func (h *hostedSpace) HasDefault() bool { return h.prior != "" }
 // List reads the spaces the login reaches and adds the default and the
 // remembered targets the answer did not return, marked unreachable so they
 // stay visible.
-func (h *hostedSpace) List(ctx context.Context) ([]SpaceRow, error) {
+func (h *hostedSpace) List(ctx context.Context) ([]spaceRow, error) {
 	if err := h.login.Usable(time.Now()); err != nil {
 		return h.degraded(fmt.Sprintf("the stored login for %s expired; run 'slivingdoc login' again", h.login.Endpoint))
 	}
@@ -1442,7 +1588,7 @@ func (h *hostedSpace) List(ctx context.Context) ([]SpaceRow, error) {
 	if err != nil {
 		return h.degraded(h.failureHint(err))
 	}
-	rows := make([]SpaceRow, 0, len(spaces))
+	rows := make([]spaceRow, 0, len(spaces))
 	listed := make(map[string]bool, len(spaces))
 	for _, sp := range spaces {
 		listed[sp.Name] = true
@@ -1465,12 +1611,12 @@ func (h *hostedSpace) List(ctx context.Context) ([]SpaceRow, error) {
 }
 
 // Create asks the site to create one space for the login's account.
-func (h *hostedSpace) Create(ctx context.Context, name string) (SpaceRow, error) {
+func (h *hostedSpace) Create(ctx context.Context, name string) (spaceRow, error) {
 	sp, err := h.client.CreateSpace(ctx, h.login.Key, name)
 	if err != nil {
-		return SpaceRow{}, createRefusal(err, name)
+		return spaceRow{}, createRefusal(err, name)
 	}
-	return SpaceRow{Name: sp.Name, Owner: sp.Owner, Access: sp.Access, Reachable: true}, nil
+	return spaceRow{Name: sp.Name, Owner: sp.Owner, Access: sp.Access, Reachable: true}, nil
 }
 
 // SetDefault stores the space as the login's default under the
@@ -1516,8 +1662,8 @@ func storeDefault(ctx context.Context, file credentials.File, login credentials.
 
 // degraded is the failed listing's answer: the default and every
 // remembered target of this login, marked unreachable, plus one hint.
-func (h *hostedSpace) degraded(hint string) ([]SpaceRow, error) {
-	var rows []SpaceRow
+func (h *hostedSpace) degraded(hint string) ([]spaceRow, error) {
+	var rows []spaceRow
 	seen := make(map[string]bool)
 	add := func(name string) {
 		if name == "" || seen[name] {
@@ -1560,8 +1706,8 @@ func (h *hostedSpace) matches(t settings.Target) bool {
 	return t.Kind == settings.KindHosted && t.Name != "" && (t.Endpoint == "" || t.Endpoint == h.login.Endpoint)
 }
 
-func (h *hostedSpace) row(name, owner string, access credentials.Access, reachable bool) SpaceRow {
-	return SpaceRow{Name: name, Owner: owner, Access: access, Directories: h.directories(name), Reachable: reachable}
+func (h *hostedSpace) row(name, owner string, access credentials.Access, reachable bool) spaceRow {
+	return spaceRow{Name: name, Owner: owner, Access: access, Directories: h.directories(name), Reachable: reachable}
 }
 
 // directories are the directories of this login that remember the target,
@@ -1611,13 +1757,13 @@ func createRefusal(err error, name string) error {
 	}
 }
 
-func rowNamed(rows []SpaceRow, name string) (SpaceRow, bool) {
+func rowNamed(rows []spaceRow, name string) (spaceRow, bool) {
 	for _, row := range rows {
 		if row.Name == name {
 			return row, true
 		}
 	}
-	return SpaceRow{}, false
+	return spaceRow{}, false
 }
 
 func listedNames(groups []spaceGroup) string {
@@ -1635,6 +1781,172 @@ func listedNames(groups []spaceGroup) string {
 	return strings.Join(names, ", ")
 }
 
-func sortRows(rows []SpaceRow) {
-	slices.SortFunc(rows, func(a, b SpaceRow) int { return strings.Compare(a.Name, b.Name) })
+func sortRows(rows []spaceRow) {
+	slices.SortFunc(rows, func(a, b spaceRow) int { return strings.Compare(a.Name, b.Name) })
+}
+
+// SpaceListResult is the space query result: one deterministic page of the
+// space listing with the metadata a caller needs to ask for the next page.
+// Field names, types and the schema version are stable within one version
+// (J2, J5).
+type SpaceListResult struct {
+	Type          string       `json:"type"`
+	SchemaVersion int          `json:"schema_version"`
+	Page          int          `json:"page"`
+	PageSize      int          `json:"page_size"`
+	Total         int          `json:"total"`
+	HasNext       bool         `json:"has_next"`
+	Groups        []SpaceGroup `json:"groups"`
+}
+
+// SpaceGroup is one backend's identity and its rows on the returned page. A
+// group whose rows all fall outside the page keeps its identity, its default
+// and its hints with an empty rows array, so a page never hides a backend
+// (J2, SpaceList.3).
+type SpaceGroup struct {
+	Kind     string     `json:"kind"`
+	Endpoint string     `json:"endpoint,omitempty"`
+	Account  string     `json:"account,omitempty"`
+	Default  string     `json:"default,omitempty"`
+	Hints    []string   `json:"hints"`
+	Rows     []SpaceRow `json:"rows"`
+}
+
+// SpaceRow is one listed target on the returned page: the facts the text
+// listing shows, with an explicit field for each, and never an internal type,
+// a credential or a token (J2, J6).
+type SpaceRow struct {
+	Name        string   `json:"name"`
+	Owner       string   `json:"owner,omitempty"`
+	Access      string   `json:"access,omitempty"`
+	Directories []string `json:"directories"`
+	Reachable   bool     `json:"reachable"`
+	Default     bool     `json:"default"`
+}
+
+// spaceListWarning is the diagnostic a failed backend listing writes on
+// stderr in JSON mode. The reason itself stays in the record's hints, so the
+// warning carries no cause, credential or raw error text (J1, J2).
+type spaceListWarning struct {
+	Type          string `json:"type"`
+	SchemaVersion int    `json:"schema_version"`
+	Code          string `json:"code"`
+	Message       string `json:"message"`
+}
+
+// SpaceList returns a deterministic, non-interactive page of space rows.
+func (s *Space) SpaceList(ctx context.Context, page, pageSize int) (SpaceListResult, error) {
+	if err := validateSpacePage(page, pageSize); err != nil {
+		return SpaceListResult{}, fmt.Errorf("space: %w", err)
+	}
+	if err := s.prepare(ctx); err != nil {
+		return SpaceListResult{}, err
+	}
+	groups, err := s.listing(ctx)
+	if err != nil {
+		return SpaceListResult{}, err
+	}
+	_, result := spacePage(groups, page, pageSize)
+	return result, nil
+}
+
+// spacePage sorts the listing into the one global order and returns the
+// requested window with the record that describes it: one-based pages over
+// the globally ordered rows, with total, page size and has_next facts, and an
+// empty window for a page past the end (J5, SpaceList.2).
+func spacePage(groups []spaceGroup, page, pageSize int) ([]spaceGroup, SpaceListResult) {
+	ordered := sortedSpaceGroups(groups)
+	total := 0
+	for _, group := range ordered {
+		total += len(group.rows)
+	}
+	start := int64(page-1) * int64(pageSize)
+	end := start + int64(pageSize)
+	window := make([]spaceGroup, 0, len(ordered))
+	paged := SpaceListResult{
+		Type:          "space.list",
+		SchemaVersion: jsonSchemaVersion,
+		Page:          page,
+		PageSize:      pageSize,
+		Total:         total,
+		HasNext:       end < int64(total),
+		Groups:        make([]SpaceGroup, 0, len(ordered)),
+	}
+	var position int64
+	for _, group := range ordered {
+		rows := make([]spaceRow, 0, len(group.rows))
+		records := make([]SpaceRow, 0, len(group.rows))
+		for _, row := range group.rows {
+			at := position
+			position++
+			if at < start || at >= end {
+				continue
+			}
+			rows = append(rows, row)
+			records = append(records, spaceRowRecord(group, row))
+		}
+		window = append(window, spaceGroup{
+			backend: group.backend, header: group.header, rows: rows,
+			defaultName: group.defaultName, hasDefault: group.hasDefault,
+			hints: group.hints, noDefault: group.noDefault,
+		})
+		paged.Groups = append(paged.Groups, spaceGroupRecord(group, records))
+	}
+	return window, paged
+}
+
+// sortedSpaceGroups orders the listing by backend kind, backend identity and
+// then space name, which is the global order every page is cut from (J5).
+func sortedSpaceGroups(groups []spaceGroup) []spaceGroup {
+	ordered := slices.Clone(groups)
+	for i := range ordered {
+		rows := slices.Clone(ordered[i].rows)
+		sortRows(rows)
+		ordered[i].rows = rows
+	}
+	slices.SortStableFunc(ordered, func(a, b spaceGroup) int { return compareSpaceHeaders(a.header, b.header) })
+	return ordered
+}
+
+// compareSpaceHeaders orders two backends by the identity that names their
+// group: the kind first, then the stored login or S3 identity.
+func compareSpaceHeaders(a, b SpaceHeader) int {
+	return cmp.Or(
+		strings.Compare(string(a.Kind), string(b.Kind)),
+		strings.Compare(a.Endpoint, b.Endpoint),
+		strings.Compare(a.Region, b.Region),
+		strings.Compare(a.Profile, b.Profile),
+		strings.Compare(a.Account, b.Account),
+	)
+}
+
+// spaceGroupRecord is one group's explicit record: the identity, the active
+// default, the hints that explain a degraded or unreachable row, and the
+// page's rows (SpaceList.3).
+func spaceGroupRecord(group spaceGroup, rows []SpaceRow) SpaceGroup {
+	return SpaceGroup{
+		Kind:     string(group.header.Kind),
+		Endpoint: group.header.Endpoint,
+		Account:  group.header.Account,
+		Default:  group.defaultName,
+		Hints:    append([]string{}, group.hints...),
+		Rows:     rows,
+	}
+}
+
+// spaceRowRecord is one row's explicit record. A hosted row the listing
+// returned names its owner and access, as the text row does; an unreachable
+// row names neither, because nothing listed it (J6, SpaceList.3).
+func spaceRowRecord(group spaceGroup, row spaceRow) SpaceRow {
+	record := SpaceRow{
+		Name:        row.Name,
+		Directories: cappedDirectories(row.Directories),
+		Reachable:   row.Reachable,
+		Default:     group.defaultName != "" && row.Name == group.defaultName,
+	}
+	if row.Reachable && group.header.Kind == settings.KindHosted {
+		record.Owner = spaceOwner(row)
+		record.Access = spaceAccess(row)
+	}
+	return record
 }

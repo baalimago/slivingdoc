@@ -9,7 +9,6 @@ import (
 	"context"
 	"errors"
 	"flag"
-	"fmt"
 	"io"
 
 	"github.com/baalimago/slivingdoc/internal/app"
@@ -63,10 +62,10 @@ func (c *command) Help() string { return helpText }
 func (c *command) Setup(context.Context) error {
 	path, err := app.OperationPath(c.flagset, c.opts.Cwd)
 	if err != nil {
-		return fmt.Errorf("commit: %w", err)
+		return app.Prefixed("commit", err)
 	}
 	if !c.messageSet {
-		return errors.New("commit: a message is required: -m <message>")
+		return app.Refuse("commit: a message is required: -m <message>")
 	}
 	runtime, err := app.Setup(c.engine, c.flags, c.opts.WithAssociation(path))
 	if err != nil {
@@ -91,7 +90,17 @@ func (c *command) Run(ctx context.Context) error {
 		path = c.runtime.NotebookDirectory()
 	}
 	if err := c.runtime.AskForSecret(ctx); err != nil {
+		if app.JSONOutput(c.opts) {
+			return err
+		}
 		return app.Report(c.opts.Out(), notebook.Result{}, err, path, c.opts.Env, c.runtime.ReadOnlyPaths(), c.runtime.WritablePaths())
+	}
+	if app.JSONOutput(c.opts) {
+		result, err := c.runtime.Commit(ctx, path, c.message)
+		if err != nil {
+			return err
+		}
+		return app.ReportOperationJSON(c.opts.Out(), app.OperationCommit, result, path, c.runtime.ReadOnlyPaths(), c.runtime.WritablePaths())
 	}
 	result, err := c.runtime.WithProgress("Publishing", path, func() (notebook.Result, error) {
 		return c.runtime.Commit(ctx, path, c.message)
@@ -130,8 +139,11 @@ error shows the status line (the code, a middle dot, and the reason token),
 the message, one line per file with its reason and one-based inclusive line
 ranges when present, a 'next:' line naming the caller's next step, the
 retryable verdict, and the same trailers when configured, and
-exits nonzero. Colour is presentation-only: it appears only on a real
-terminal, and any non-empty NO_COLOR disables it.
+exits nonzero. With -json, success writes the commit record as one JSONL
+object, carrying the MCP operation result under its own type and
+schema_version; no passphrase prompt and no progress line are written, and
+failures write the normalized JSON error record. Colour is presentation-only: it
+appears only on a real terminal, and any non-empty NO_COLOR disables it.
 
 An encrypted notebook resolves its passphrase or recovery code from
 SLIVINGDOC_PASSPHRASE, the envfile named by SLIVINGDOC_PASSPHRASE_FILE, or the
