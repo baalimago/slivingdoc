@@ -56,7 +56,11 @@ type StoreFactory func(ctx context.Context, cfg ServiceConfig) (storage.ObjectSt
 // store factory, and OS termination signals. Stdout carries only MCP
 // protocol messages and --help/--version output; logs go to Stderr.
 type ProcessOptions struct {
-	Args             []string
+	Args []string
+	// Output is the router-selected output mode (0 for text, 1 for JSONL).
+	// It is resolved before command construction so commands can choose their
+	// presenter without rescanning process arguments.
+	Output           int
 	Env              []string
 	Cwd              string
 	CacheDir         string
@@ -172,6 +176,10 @@ type process struct {
 	engine git.Engine
 	stdout io.Writer
 	stderr io.Writer
+	// jsonOutput is ProcessOptions.Output resolved to a bool: the router
+	// selected JSONL, whose stderr carries normalized records only, so the
+	// process logger writes nowhere (logOutput, README J1).
+	jsonOutput bool
 
 	// stdin and terminal answer the encrypt command's secret prompt and the
 	// passphrase ask of pull and commit. A process off a terminal never asks
@@ -208,6 +216,18 @@ type process struct {
 	login      ProcessOptions
 	signInWait time.Duration
 	signInPoll time.Duration
+}
+
+// logOutput is where the process logger writes. Text mode logs on stderr,
+// shared with every other stderr writer through the router's guard; JSONL
+// mode keeps stderr for normalized diagnostic records, so the logger writes
+// nowhere and no raw record can break the stream (README J1,
+// architecture/logging.md).
+func (p process) logOutput() io.Writer {
+	if p.jsonOutput {
+		return io.Discard
+	}
+	return p.stderr
 }
 
 // Setup resolves the configuration, opens the pinned native engine, builds
@@ -280,6 +300,7 @@ func Setup(engine git.Engine, flags *Flags, opts ProcessOptions) (*Runtime, erro
 		args:             args,
 		flags:            flags,
 		logger:           opts.Logger,
+		jsonOutput:       JSONOutput(opts),
 		env:              env,
 		cwd:              cwd,
 		cacheDir:         cacheDir,
@@ -465,7 +486,7 @@ func setup(p process) (*Runtime, error) {
 	base := p.logger
 	if base == nil {
 		var levelErr error
-		base, levelErr = NewLogger(p.env, p.stderr)
+		base, levelErr = NewLogger(p.env, p.logOutput())
 		if levelErr != nil {
 			Module(base, ModuleApp).Warn("falling back to the default log level", "error", levelErr)
 		}
@@ -479,8 +500,10 @@ func setup(p process) (*Runtime, error) {
 	if cfg.logConfigured {
 		// A logging flag (or SLIVINGDOC_LOG_TIMESTAMP) resolves only after
 		// the flags parse, so the runtime logger is rebuilt here; records
-		// before this point follow the environment configuration.
-		rebuilt, levelErr := runtimeLogger(cfg, p.env, p.stderr)
+		// before this point follow the environment configuration. The rebuild
+		// keeps the writer the router chose for the resolved output mode, so
+		// a log flag cannot put a raw record on a JSONL stderr (README J1).
+		rebuilt, levelErr := runtimeLogger(cfg, p.env, p.logOutput())
 		if levelErr != nil {
 			Module(rebuilt, ModuleApp).Warn("falling back to the default log level", "error", levelErr)
 		}

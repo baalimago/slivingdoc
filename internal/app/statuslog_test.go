@@ -3,12 +3,175 @@ package app
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
+	"slices"
+	"sort"
 	"strings"
 	"testing"
 
+	"github.com/baalimago/slivingdoc/internal/git"
 	"github.com/baalimago/slivingdoc/internal/notebook"
 )
+
+// TestReportStatusJSON proves ReportStatusJSON.1: one versioned status
+// record carries every machine-readable status fact, with explicit fields,
+// and changes is an array even when the directory has none.
+func TestReportStatusJSON(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		st     notebook.Status
+		target string
+		want   string
+	}{
+		{
+			name: "changes", target: "hosted space=notes",
+			st: notebook.Status{Generation: 7, Pulled: true, Changes: []notebook.Change{
+				{Path: "README.md", Kind: notebook.ChangeModified, Insertions: 2, Deletions: 1},
+				{Path: "new.md", Kind: notebook.ChangeAdded, Insertions: 4},
+				{Path: "old.md", Kind: notebook.ChangeDeleted, Deletions: 3},
+			}},
+			want: `{"type":"status","schema_version":1,"path":"/work/notes","target":"hosted space=notes","generation":7,"pulled":true,"recovery_required":false,"changes":[{"path":"README.md","kind":"modified","insertions":2,"deletions":1},{"path":"new.md","kind":"added","insertions":4,"deletions":0},{"path":"old.md","kind":"deleted","insertions":0,"deletions":3}]}` + "\n",
+		},
+		{
+			name: "clean", target: "hosted space=notes",
+			st:   notebook.Status{Generation: 7, Pulled: true},
+			want: `{"type":"status","schema_version":1,"path":"/work/notes","target":"hosted space=notes","generation":7,"pulled":true,"recovery_required":false,"changes":[]}` + "\n",
+		},
+		{
+			name: "recovery", target: "hosted space=notes",
+			st:   notebook.Status{Generation: 7, Pulled: true, RecoveryRequired: true},
+			want: `{"type":"status","schema_version":1,"path":"/work/notes","target":"hosted space=notes","generation":7,"pulled":true,"recovery_required":true,"changes":[]}` + "\n",
+		},
+		{
+			name: "not pulled", target: "bucket b",
+			st:   notebook.Status{},
+			want: `{"type":"status","schema_version":1,"path":"/work/notes","target":"bucket b","generation":0,"pulled":false,"recovery_required":false,"changes":[]}` + "\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var out bytes.Buffer
+			if err := ReportStatusJSON(&out, tc.st, "/work/notes", tc.target); err != nil {
+				t.Fatalf("ReportStatusJSON() = %v", err)
+			}
+			if got := out.String(); got != tc.want {
+				t.Fatalf("status JSON = %q, want %q", got, tc.want)
+			}
+			assertOneJSONRecord(t, out.Bytes(), []string{
+				"type", "schema_version", "path", "target", "generation", "pulled", "recovery_required", "changes",
+			})
+		})
+	}
+}
+
+// TestReportLogJSON proves ReportLogJSON.1: one versioned log record keeps
+// the newest-first order of the history and reports truncation as has_more,
+// with an array of sanitized entries.
+func TestReportLogJSON(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		h    notebook.History
+		want string
+	}{
+		{
+			name: "entry",
+			h:    notebook.History{Entries: []notebook.LogEntry{{Message: "Minutes: planning"}}},
+			want: `{"type":"log","schema_version":1,"path":"/work/notes","entries":[{"message":"Minutes: planning"}],"has_more":false}` + "\n",
+		},
+		{
+			name: "empty",
+			h:    notebook.History{},
+			want: `{"type":"log","schema_version":1,"path":"/work/notes","entries":[],"has_more":false}` + "\n",
+		},
+		{
+			name: "multiline and control characters",
+			h: notebook.History{
+				Entries: []notebook.LogEntry{{Message: "Minutes: planning\n\nbody"}, {Message: "old\x1b[2J\rspoof"}},
+				More:    true,
+			},
+			want: `{"type":"log","schema_version":1,"path":"/work/notes","entries":[{"message":"Minutes: planning\n\nbody"},{"message":"old [2J spoof"}],"has_more":true}` + "\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var out bytes.Buffer
+			if err := ReportLogJSON(&out, tc.h, "/work/notes"); err != nil {
+				t.Fatalf("ReportLogJSON() = %v", err)
+			}
+			if got := out.String(); got != tc.want {
+				t.Fatalf("log JSON = %q, want %q", got, tc.want)
+			}
+			assertOneJSONRecord(t, out.Bytes(), []string{"type", "schema_version", "path", "entries", "has_more"})
+		})
+	}
+}
+
+// TestQueryJSONWriteFailure proves no presenter claims success after a failed
+// write or an encoding it cannot produce.
+func TestQueryJSONWriteFailure(t *testing.T) {
+	t.Parallel()
+	want := io.ErrClosedPipe
+	if err := ReportStatusJSON(refusedWriter{}, notebook.Status{}, "/n", "bucket b"); !errors.Is(err, want) {
+		t.Fatalf("ReportStatusJSON(failing writer) = %v, want %v", err, want)
+	}
+	if err := ReportLogJSON(refusedWriter{}, notebook.History{}, "/n"); !errors.Is(err, want) {
+		t.Fatalf("ReportLogJSON(failing writer) = %v, want %v", err, want)
+	}
+}
+
+func TestReportOperationJSONCarriesTheMCPShapeUnderItsHeader(t *testing.T) {
+	t.Parallel()
+	var out bytes.Buffer
+	result := notebook.Result{Generation: 7, Stat: git.DiffStat{
+		Files:      []git.FileStat{{Path: "README.md", Insertions: 2, Deletions: 1}},
+		Insertions: 2,
+		Deletions:  1,
+	}}
+	if err := ReportOperationJSON(&out, OperationCommit, result, "/work/notes", []string{"docs"}, []string{"src"}); err != nil {
+		t.Fatalf("ReportOperationJSON() = %v", err)
+	}
+	want := `{"type":"commit","schema_version":1,"code":"OK","path":"/work/notes","generation":7,"materialized":false,"filesChanged":1,"insertions":2,"deletions":1,"files":[{"path":"README.md","insertions":2,"deletions":1}],"readOnly":["docs"],"writable":["src"]}` + "\n"
+	if out.String() != want {
+		t.Fatalf("operation JSON = %q, want %q", out.String(), want)
+	}
+}
+
+type refusedWriter struct{}
+
+func (refusedWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
+
+// assertOneJSONRecord proves the bytes are exactly one JSON object and one
+// newline, with no raw control character or escape sequence, carrying exactly
+// the documented field names.
+func assertOneJSONRecord(t *testing.T, data []byte, fields []string) {
+	t.Helper()
+	if bytes.Count(data, []byte("\n")) != 1 || len(data) == 0 || data[len(data)-1] != '\n' {
+		t.Fatalf("record = %q, want one line ending in one newline", data)
+	}
+	for _, b := range data[:len(data)-1] {
+		if b < 0x20 {
+			t.Fatalf("record %q holds the raw control byte %#x", data, b)
+		}
+	}
+	var record map[string]any
+	if err := json.Unmarshal(data, &record); err != nil {
+		t.Fatalf("record %q is not one JSON object: %v", data, err)
+	}
+	got := make([]string, 0, len(record))
+	for name := range record {
+		got = append(got, name)
+	}
+	sort.Strings(got)
+	want := append([]string(nil), fields...)
+	sort.Strings(want)
+	if !slices.Equal(got, want) {
+		t.Fatalf("record fields = %v, want %v", got, want)
+	}
+}
 
 func TestReportStatus(t *testing.T) {
 	t.Parallel()

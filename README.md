@@ -100,6 +100,30 @@ echo "hello from $(hostname)" > notes/hello.md
 slivingdoc commit notes -m "First note"
 ```
 
+### Machine-readable queries
+
+`-json` (also `--json` and `-json=<bool>`) turns `pull`, `commit`, and the
+read-only queries `status`, `log`, `version` and the `space` listing into JSONL: one JSON
+object per line, results on stdout and diagnostics on stderr, each record
+naming its `type` and `schema_version`. The space listing pages the same
+order with `--page N` and `--page-size N` (one-based, 50 rows by default).
+
+```sh
+slivingdoc -json status notes
+# {"type":"status","schema_version":1,"path":"/work/notes","target":"space notes","generation":7,...}
+slivingdoc -json space --page 2 --page-size 10
+# {"type":"space.list","schema_version":1,"page":2,"page_size":10,"total":23,"has_next":true,...}
+slivingdoc -json pull notes
+# {"type":"pull","schema_version":1,"code":"OK","path":"/work/notes","generation":7,"filesChanged":1,...}
+```
+
+A failure is one `{"type":"error",...}` record whose `message` is the line
+the same command prints without `-json`, or `command could not be completed`
+when the failure carries a cause. `serve` (stdout is MCP JSON-RPC), `login`,
+`logout` and `encrypt` refuse the flag. JSON pull and commit carry the success
+fields the MCP tools return, under the record's own `type`; without the flag
+every command prints exactly what it printed before.
+
 ## Development
 
 [`AGENTS.md`](AGENTS.md) is the developer guide and

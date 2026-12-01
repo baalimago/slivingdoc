@@ -233,11 +233,13 @@ undecorated view.
 **The terminal ask of `pull` and `commit`.** The one-shot commands run where a
 person can answer, so they ask instead of refusing. Before the operation and
 before any progress line, `Runtime.AskForSecret` (`cmd/pull`, `cmd/commit`)
-asks `Service.AskForSecret` only when all three conditions hold: the process
+asks `Service.AskForSecret` only when all four conditions hold: the process
 can ask (`ProcessOptions.terminal` reports `OnTerminal`, so stdin and stderr
-are terminals), the keyring holds no candidate at all, and the stored
-`current` is a version-two wrapper (`Service.storedCurrent` reads it, with no
-key, purely to decide). The answer becomes the `SourcePrompt` candidate of the
+are terminals), the process is not in JSONL mode (`p.jsonOutput`, whose stderr
+carries normalized records only, [cli.md](./cli.md), JSON output), the keyring
+holds no candidate at all, and the stored `current` is a version-two wrapper
+(`Service.storedCurrent` reads it, with no key, purely to decide). A `-json
+pull` or `commit` therefore ends at `KEY_REQUIRED` instead of asking. The answer becomes the `SourcePrompt` candidate of the
 same keyring, so the operation that follows opens the notebook with it. The
 prompt is masked: the terminal stops echoing before the label is drawn, and
 one `*` per character appears instead of the typed secret
@@ -245,8 +247,8 @@ one `*` per character appears instead of the typed secret
 commands use for every passphrase question. A wrong answer is `KEY_REJECTED`
 rather than a second question, an empty answer, Ctrl-C, or Ctrl-D with nothing
 typed is `KEY_REQUIRED`, and the answer is never written to the key record. A
-process off a terminal asks nothing, which is how a script and the MCP server
-keep the `KEY_REQUIRED` refusal; a store read that fails here decides nothing
+process off a terminal asks nothing, which is how a script, a JSONL command and
+the MCP server keep the `KEY_REQUIRED` refusal; a store read that fails here decides nothing
 and leaves the operation to report the failure in its own taxonomy.
 
 **The `encrypt` command family.** `slivingdoc encrypt

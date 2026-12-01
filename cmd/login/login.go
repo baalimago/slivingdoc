@@ -155,7 +155,7 @@ S3 bucket
 Usage:
   slivingdoc space [--storage auto|hosted|s3] [--endpoint <url>]
                    [--profile <name>] [--region <region>] [--path-style]
-                   [--prefix <prefix>]
+                   [--prefix <prefix>] [--page <n>] [--page-size <n>]
   slivingdoc space [flags] <name>
   slivingdoc space [flags] new <name>
 
@@ -171,6 +171,13 @@ stdout and stderr are all a terminal, the targets appear as a numbered
 table with one create row after each backend instead: the number you type
 becomes that target's default, and a create row asks for a name, creates
 the target, and makes it the default (q changes nothing).
+
+--page and --page-size page the listing instead: the rows are ordered by
+backend and name, --page is one-based and defaults to 1, --page-size
+defaults to 50, and the caption names the window. A page never opens the
+picker, and a page past the end lists no rows. With -json the same window
+is one space.list record, so a script reads the listing without a terminal
+and without the picker; -json refuses a name or 'new'.
 
 With a name, checks that one identity lists that target and stores it as
 the one global default. A hosted name sets the selected login's default
@@ -207,4 +214,6 @@ Flags:
   --region string    S3 region (S3 only)                           AWS_REGION
   --path-style       force S3 path-style addressing (S3 only)      SLIVINGDOC_PATH_STYLE
   --prefix string    notebook prefix inside an S3 bucket           SLIVINGDOC_PREFIX
+  --page int         one-based page of a listing (default 1)
+  --page-size int    rows per page of a listing (default 50)
 `

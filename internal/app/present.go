@@ -158,6 +158,30 @@ func emptyGroupLine(kind settings.Kind) string {
 	return "No spaces yet; run 'slivingdoc space new <name>' to create one."
 }
 
+// renderPage writes one page of the listing: the same group headers and rows
+// the complete listing prints, restricted to the requested window, with the
+// page facts a caller needs to ask for another page. An identity whose rows
+// all fall outside the window keeps its header, so a page never hides a
+// backend (J5).
+func (s *Space) renderPage(groups []spaceGroup, paged SpaceListResult) {
+	style, out := s.opts.outStyle(), s.opts.Out()
+	for i, group := range groups {
+		if i > 0 {
+			fmt.Fprintln(out)
+		}
+		fmt.Fprintln(out, groupHeaderLine(style, group.header))
+		for _, row := range group.rows {
+			fmt.Fprintln(out, spaceRowLine(style, row, group.defaultName, group.header.Kind))
+		}
+	}
+	fmt.Fprintln(out, pageLine(paged))
+}
+
+// pageLine is the plain listing's page caption.
+func pageLine(paged SpaceListResult) string {
+	return fmt.Sprintf("page %d, %d rows per page, %d targets", paged.Page, paged.PageSize, paged.Total)
+}
+
 // hints writes every group's hints to stderr. A hint that reports a
 // degraded or unreachable identity begins with a literal "! " in plain and
 // styled output; the no-default hint keeps its text and no mark.
@@ -185,7 +209,7 @@ func noDefaultLine(kind settings.Kind) string {
 // spaceRowLine is one row: the marker, the name, its directories, and,
 // for a hosted row the listing returned, its access and owner. An S3
 // account is already named by its group header.
-func spaceRowLine(style tui.Style, row SpaceRow, defaultName string, kind settings.Kind) string {
+func spaceRowLine(style tui.Style, row spaceRow, defaultName string, kind settings.Kind) string {
 	marker := " "
 	if row.Name == defaultName {
 		marker = "*"
@@ -218,6 +242,18 @@ func directoryDisplay(dirs []string) string {
 		text += fmt.Sprintf(", +%d", extra)
 	}
 	return text
+}
+
+// cappedDirectories bounds a target's directories the way the text listing
+// does: the first three, then the count of the rest, so a JSON record never
+// carries an unbounded list (J6).
+func cappedDirectories(dirs []string) []string {
+	capped := append([]string{}, dirs...)
+	if len(capped) > 3 {
+		extra := len(capped) - 3
+		capped = append(capped[:3], fmt.Sprintf("+%d", extra))
+	}
+	return capped
 }
 
 // spacePicker is the terminal form of the space listing: one table whose
@@ -292,14 +328,14 @@ func namePrompt(kind settings.Kind) string {
 	return "Name for the new hosted space: "
 }
 
-func spaceAccess(row SpaceRow) string {
+func spaceAccess(row spaceRow) string {
 	if row.Access == "" {
 		return string(credentials.AccessRead)
 	}
 	return string(row.Access)
 }
 
-func spaceOwner(row SpaceRow) string {
+func spaceOwner(row spaceRow) string {
 	if row.Owner == "" {
 		return "a team"
 	}

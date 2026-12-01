@@ -44,6 +44,9 @@ type loginRig struct {
 	// extraEnv is appended to the process environment, so a test can set a
 	// variable the login flow never writes.
 	extraEnv []string
+	// output is the router-selected output mode of the rig's options: 1 asks
+	// for JSONL, 0 for text.
+	output int
 	// s3 is the fake administration of each S3 profile, and s3Configs is
 	// what the command resolved, so a test proves which identity it used.
 	s3        map[string]s3IdentityFixture
@@ -75,6 +78,7 @@ func (r *loginRig) prepared(t *testing.T) *Login {
 func (r *loginRig) opts() ProcessOptions {
 	return ProcessOptions{
 		Env:    append([]string{credentials.DirEnv + "=" + r.dir, SiteEnv + "=" + r.site.URL()}, r.extraEnv...),
+		Output: r.output,
 		Stdout: &r.out,
 		Stderr: &r.errOut,
 		OpenBrowser: func(url string) error {

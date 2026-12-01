@@ -6,6 +6,7 @@ package cli
 
 import (
 	"context"
+	"io"
 	"log/slog"
 	"os"
 
@@ -22,6 +23,14 @@ import (
 	"github.com/baalimago/slivingdoc/internal/app"
 	"github.com/baalimago/slivingdoc/internal/git"
 	"github.com/baalimago/slivingdoc/internal/tui"
+)
+
+// OutputMode is the process-wide output format selected by the router.
+type OutputMode int
+
+const (
+	OutputText OutputMode = iota
+	OutputJSON
 )
 
 // Usage is the router help. The %v is the command description table.
@@ -45,6 +54,19 @@ space' lists the login's spaces, 'slivingdoc space <name>' sets the default
 one, and 'slivingdoc space new <name>' creates one; --storage
 auto|hosted|s3 chooses between a login and S3 explicitly. 'slivingdoc
 logout' revokes the login.
+
+Machine-readable output: -json, --json and -json=<bool> turn a supported
+command into
+JSONL: one JSON object per line, results on stdout and diagnostics on
+stderr, each record naming its type and schema_version 1, with no colour,
+table, prompt or log record. The queries that take -json are status, log,
+version and a space listing (--page N, --page-size N: one-based, 50 rows by
+default), which writes one space.list record. pull and commit also write one
+pull or commit record, carrying the MCP operation success object's fields,
+including generation, materialization and diffstat. serve, login, logout and encrypt refuse -json, because they
+speak MCP or ask a person. A failure is one error record whose message is
+the one line the command prints without -json, or "command could not be
+completed" when the failure carries a cause.
 
 'slivingdoc encrypt init|status|passwd|recovery|rekey' manages the
 encryption of a notebook's stored objects; the visible directory, private
@@ -75,27 +97,76 @@ func Commands(engine git.Engine, opts app.ProcessOptions) map[string]cmd.Command
 		"logout":    login.LogoutCommand(opts),
 		"space":     login.SpaceCommand(opts),
 		"encrypt":   encrypt.Command(engine, opts),
-		"version|v": version.Command(opts.Stdout),
+		"version|v": version.Command(opts),
 	}
 }
 
 // Run routes args to a command and returns the process exit code.
 func Run(ctx context.Context, args []string, engine git.Engine, opts app.ProcessOptions) int {
+	return runWith(ctx, args, engine, opts, Commands)
+}
+
+// runWith is Run over an injectable command builder. The builder receives the
+// resolved options, so a test observes exactly the options the router hands a
+// command — the output mode included — instead of rebuilding them itself.
+func runWith(ctx context.Context, args []string, engine git.Engine, opts app.ProcessOptions, build func(git.Engine, app.ProcessOptions) map[string]cmd.Command) int {
 	opts = withProcessEnv(opts)
 	environment := opts.Env
+	// The scan runs before the logger and command map used for execution are
+	// constructed. A temporary map supplies command flag metadata only.
+	formatCommands := build(engine, opts)
+	mode, routedArgs, scanErr := scanOutputMode(args[1:], formatCommands)
+	args = append([]string{firstArg(args)}, routedArgs...)
+	opts.Output = int(mode)
+	if scanErr != nil {
+		r := newRouter(nil, opts)
+		r.mode = mode
+		r.jsonFailure("INVALID_ARGUMENT", scanErr.Error(), 1)
+		return 1
+	}
+	commands := build(engine, opts)
+	router := newRouter(commands, opts)
+	router.mode = mode
+	if router.rejectUnsupported(args) {
+		return 1
+	}
 	// Every writer of stderr, the logger included, shares one guard, so
 	// a log record never lands on the end of a progress line
 	// (architecture/tui.md).
 	guard := tui.NewGuard(opts.ErrOut())
 	opts.Stderr = guard
 
-	logger, levelErr := app.NewLogger(environment, guard)
+	logWriter := io.Writer(guard)
+	if mode == OutputJSON {
+		// Slog's text records are not part of the JSONL interface. Router-owned
+		// diagnostics are emitted below as normalized records instead.
+		logWriter = io.Discard
+	}
+	logger, levelErr := app.NewLogger(environment, logWriter)
 	slog.SetDefault(logger)
 	opts.Logger = logger
+	// The executing map is built from the resolved options, so every command
+	// hands the runtime the logger and the guarded stderr of this mode. A map
+	// built before the logger existed would give the command a nil logger,
+	// which app.setup would rebuild over stderr, bypassing the JSON sink
+	// (README J1).
+	commands = build(engine, opts)
 
 	log := app.Module(logger, app.ModuleCLI)
 	if levelErr != nil {
-		log.Warn("falling back to the default log level", "error", levelErr)
+		switch {
+		case mode != OutputJSON:
+			log.Warn("falling back to the default log level", "error", levelErr)
+		// A successful version query is the one JSON result that carries no
+		// diagnostics (README, `slivingdoc -json version`), so a malformed
+		// LOG_LEVEL stays silent for it; a version invocation the router
+		// refuses before the presenter, and every other query, keeps the
+		// normalized warning.
+		case !router.versionQuerySucceeds(args):
+			if !router.warning("INVALID_LOG_LEVEL", "falling back to the default log level") {
+				return 1
+			}
+		}
 	}
 	log.Debug("routing command", "args", args[1:])
 
@@ -103,10 +174,22 @@ func Run(ctx context.Context, args []string, engine git.Engine, opts app.Process
 	// native engine, the operation, and shutdown — because a slow pull is
 	// diagnosed end to end, not from the operation alone.
 	stopPerf := app.StartPerf(environment, log)
-	code := newRouter(Commands(engine, opts), opts).run(ctx, args)
+	router = newRouter(commands, opts)
+	router.mode = mode
+	code := router.run(ctx, args)
+	if router.outputWriteFailed() {
+		code = 1
+	}
 	stopPerf()
 	log.Debug("command finished", "exit", code)
 	return code
+}
+
+func firstArg(args []string) string {
+	if len(args) == 0 {
+		return "slivingdoc"
+	}
+	return args[0]
 }
 
 // withProcessEnv resolves a nil Env to the process environment and stores
