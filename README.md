@@ -1,4 +1,4 @@
-Test coverage: 87.4% 😍👌
+Test coverage: 87.6% 😍👌
 
 [![slivingdoc banner](img/banner.svg)](https://slivingdoc.dev)
 
