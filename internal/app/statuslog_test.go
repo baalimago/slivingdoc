@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/baalimago/slivingdoc/internal/git"
 	"github.com/baalimago/slivingdoc/internal/notebook"
@@ -72,6 +73,7 @@ func TestReportStatusJSON(t *testing.T) {
 // with an array of sanitized entries.
 func TestReportLogJSON(t *testing.T) {
 	t.Parallel()
+	created := time.Date(2026, 8, 9, 12, 0, 0, 0, time.UTC)
 	for _, tc := range []struct {
 		name string
 		h    notebook.History
@@ -79,8 +81,11 @@ func TestReportLogJSON(t *testing.T) {
 	}{
 		{
 			name: "entry",
-			h:    notebook.History{Entries: []notebook.LogEntry{{Message: "Minutes: planning"}}},
-			want: `{"type":"log","schema_version":1,"path":"/work/notes","entries":[{"message":"Minutes: planning"}],"has_more":false}` + "\n",
+			h: notebook.History{Entries: []notebook.LogEntry{{
+				Author: "slivingdoc", Created: created, Message: "Minutes: planning",
+				Changed: &notebook.LogChange{Files: 2, Insertions: 3, Deletions: 1},
+			}}},
+			want: `{"type":"log","schema_version":1,"path":"/work/notes","entries":[{"author":"slivingdoc","created":"2026-08-09T12:00:00Z","message":"Minutes: planning","files_changed":2,"insertions":3,"deletions":1}],"has_more":false}` + "\n",
 		},
 		{
 			name: "empty",
@@ -90,10 +95,13 @@ func TestReportLogJSON(t *testing.T) {
 		{
 			name: "multiline and control characters",
 			h: notebook.History{
-				Entries: []notebook.LogEntry{{Message: "Minutes: planning\n\nbody"}, {Message: "old\x1b[2J\rspoof"}},
-				More:    true,
+				Entries: []notebook.LogEntry{
+					{Author: "slivingdoc", Created: created, Message: "Minutes: planning\n\nbody"},
+					{Author: "slivingdoc", Created: created, Message: "old\x1b[2J\rspoof", Changed: &notebook.LogChange{Files: 1}},
+				},
+				More: true,
 			},
-			want: `{"type":"log","schema_version":1,"path":"/work/notes","entries":[{"message":"Minutes: planning\n\nbody"},{"message":"old [2J spoof"}],"has_more":true}` + "\n",
+			want: `{"type":"log","schema_version":1,"path":"/work/notes","entries":[{"author":"slivingdoc","created":"2026-08-09T12:00:00Z","message":"Minutes: planning\n\nbody","files_changed":null,"insertions":null,"deletions":null},{"author":"slivingdoc","created":"2026-08-09T12:00:00Z","message":"old [2J spoof","files_changed":1,"insertions":0,"deletions":0}],"has_more":true}` + "\n",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -222,11 +230,20 @@ func TestReportLog(t *testing.T) {
 		t.Fatalf("empty log = %q, %v", out.String(), err)
 	}
 	out.Reset()
-	h := notebook.History{Entries: []notebook.LogEntry{{Message: "new\n\nbody"}, {Message: "old\x1b[2J\rspoof"}}, More: true}
+	created := time.Date(2026, 8, 9, 12, 0, 0, 0, time.UTC)
+	h := notebook.History{Entries: []notebook.LogEntry{
+		{Author: "slivingdoc", Created: created, Message: "new\n\nbody", Changed: &notebook.LogChange{Files: 2, Insertions: 5, Deletions: 1}},
+		{Author: "slivingdoc", Created: created, Message: "old\x1b[2J\rspoof", Changed: &notebook.LogChange{Files: 1}},
+	}, More: true}
 	if err := ReportLog(&out, h, nil, "/n", nil); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"  new …\n", "  old [2J spoof\n", "raise --limit"} {
+	for _, want := range []string{
+		"  AUTHOR", "  CREATED", "  FILES", "  LINES", "  MESSAGE\n",
+		"slivingdoc  2026-08-09 12:00:00Z  2      +5 -1  new …\n",
+		"slivingdoc  2026-08-09 12:00:00Z  1      0      old [2J spoof\n",
+		"raise --limit",
+	} {
 		if !strings.Contains(out.String(), want) {
 			t.Fatalf("log = %q, want %q", out.String(), want)
 		}
@@ -300,7 +317,7 @@ func TestLogNeverNamesTheAssociation(t *testing.T) {
 	t.Parallel()
 	for _, h := range []notebook.History{
 		{},
-		{Entries: []notebook.LogEntry{{Message: "the first note"}}, More: true},
+		{Entries: []notebook.LogEntry{{Author: "slivingdoc", Message: "the first note"}}, More: true},
 	} {
 		var out bytes.Buffer
 		if err := ReportLog(&out, h, nil, "/n", nil); err != nil {

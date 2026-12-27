@@ -245,6 +245,9 @@ func TestCommitRootAndParentNative(t *testing.T) {
 	if got.Tree != tree || len(got.Parents) != 0 || got.Message != "first" {
 		t.Fatalf("root commit = %+v", got)
 	}
+	if got.AuthorName != git.AuthorName || got.AuthorEmail != git.AuthorEmail || !got.AuthorTime.Equal(fixedTime()) {
+		t.Fatalf("root commit identity = %q <%s> %s, want %q <%s> %s", got.AuthorName, got.AuthorEmail, got.AuthorTime, git.AuthorName, git.AuthorEmail, fixedTime())
+	}
 
 	next := commitAt(t, repo, tree, []git.OID{root}, "second")
 	got, err = repo.ReadCommit(next)

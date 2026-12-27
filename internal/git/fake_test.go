@@ -97,7 +97,14 @@ func (f *fakeRepository) ReadTree(id OID) ([]TreeEntry, error) {
 
 func (f *fakeRepository) CreateCommit(spec CommitSpec) (OID, error) {
 	oid := fakeCommitID(spec)
-	f.commits[oid] = Commit{Tree: spec.Tree, Parents: append([]OID(nil), spec.Parents...), Message: spec.Message}
+	f.commits[oid] = Commit{
+		Tree:        spec.Tree,
+		Parents:     append([]OID(nil), spec.Parents...),
+		AuthorName:  AuthorName,
+		AuthorEmail: AuthorEmail,
+		AuthorTime:  spec.Time.UTC(),
+		Message:     spec.Message,
+	}
 	return oid, nil
 }
 

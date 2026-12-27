@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/baalimago/slivingdoc/internal/git"
 	"github.com/baalimago/slivingdoc/internal/storage/fake"
 )
 
@@ -60,7 +61,11 @@ func TestLogListsPublicationsNewestFirst(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Log() = %v", err)
 	}
-	want := []LogEntry{{"third"}, {"second"}, {"first"}}
+	want := []LogEntry{
+		{Author: git.AuthorName, Created: testNow, Message: "third", Changed: &LogChange{Files: 1, Insertions: 1, Deletions: 1}},
+		{Author: git.AuthorName, Created: testNow, Message: "second", Changed: &LogChange{Files: 1, Insertions: 1, Deletions: 1}},
+		{Author: git.AuthorName, Created: testNow, Message: "first", Changed: &LogChange{Files: 1, Insertions: 1}},
+	}
 	if !reflect.DeepEqual(h.Entries, want) || h.More {
 		t.Fatalf("Log(5) = %+v, want %v and no more", h, want)
 	}

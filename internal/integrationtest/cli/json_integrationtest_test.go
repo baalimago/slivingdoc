@@ -7,6 +7,7 @@ package cli
 
 import (
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -167,7 +168,9 @@ func TestJSONQueryScenarios(t *testing.T) {
 			t.Fatalf("log entries = %v, want the one publication", logRecord["entries"])
 		}
 		entry, _ := entries[0].(map[string]any)
-		if entry["message"] != "first notes" || logRecord["has_more"] != false {
+		if entry["message"] != "first notes" || logRecord["has_more"] != false ||
+			entry["author"] != "slivingdoc" || !strings.HasSuffix(fmt.Sprint(entry["created"]), "Z") ||
+			entry["files_changed"] != float64(1) || entry["insertions"] != float64(2) || entry["deletions"] != float64(0) {
 			t.Fatalf("log record = %v, want the newest publication and has_more false", logRecord)
 		}
 	})

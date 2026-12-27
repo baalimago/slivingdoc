@@ -204,9 +204,12 @@ func (f *fakeRepository) CreateCommit(spec git.CommitSpec) (git.OID, error) {
 	raw := serializeCommit(spec)
 	oid := gittest.ObjectID("commit", raw)
 	f.data.commits[oid] = git.Commit{
-		Tree:    spec.Tree,
-		Parents: append([]git.OID(nil), spec.Parents...),
-		Message: spec.Message,
+		Tree:        spec.Tree,
+		Parents:     append([]git.OID(nil), spec.Parents...),
+		AuthorName:  git.AuthorName,
+		AuthorEmail: git.AuthorEmail,
+		AuthorTime:  spec.Time.UTC(),
+		Message:     spec.Message,
 	}
 	f.data.raw[oid] = raw
 	return oid, nil
@@ -607,12 +610,40 @@ func parseCommit(data []byte) (git.Commit, error) {
 				return git.Commit{}, fmt.Errorf("fake: malformed commit parent: %w", err)
 			}
 			c.Parents = append(c.Parents, oid)
+		case bytes.HasPrefix(line, []byte("author ")):
+			name, email, when, err := parseAuthorLine(string(line[len("author "):]))
+			if err != nil {
+				return git.Commit{}, err
+			}
+			c.AuthorName, c.AuthorEmail, c.AuthorTime = name, email, when
 		}
 	}
 	if c.Tree.IsZero() {
 		return git.Commit{}, errors.New("fake: malformed commit: missing tree")
 	}
 	return c, nil
+}
+
+// parseAuthorLine reads the author value the fake serializer writes:
+// "<name> <email> <unix> <offset>".
+func parseAuthorLine(line string) (string, string, time.Time, error) {
+	name, rest, ok := strings.Cut(line, " <")
+	if !ok {
+		return "", "", time.Time{}, errors.New("fake: malformed commit author")
+	}
+	email, rest, ok := strings.Cut(rest, "> ")
+	if !ok {
+		return "", "", time.Time{}, errors.New("fake: malformed commit author")
+	}
+	fields := strings.Fields(rest)
+	if len(fields) == 0 {
+		return "", "", time.Time{}, errors.New("fake: malformed commit author time")
+	}
+	sec, err := strconv.ParseInt(fields[0], 10, 64)
+	if err != nil {
+		return "", "", time.Time{}, fmt.Errorf("fake: malformed commit author time: %w", err)
+	}
+	return name, email, time.Unix(sec, 0).UTC(), nil
 }
 
 // formatConflictMarkers renders a text conflict with the exact marker

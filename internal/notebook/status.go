@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"time"
 
 	"github.com/baalimago/slivingdoc/internal/git"
 )
@@ -108,7 +109,19 @@ func changesBetween(base, cur git.Snapshot) []Change {
 
 // LogEntry is one accepted publication.
 type LogEntry struct {
+	Author  string
+	Created time.Time
 	Message string
+	// Changed is the publication's summary against its parent publication,
+	// or nil when the parent is not held locally.
+	Changed *LogChange
+}
+
+// LogChange is the file and line-change summary of one publication.
+type LogChange struct {
+	Files      int
+	Insertions int
+	Deletions  int
 }
 
 // History is the recent accepted publications, newest first.
@@ -134,6 +147,18 @@ func (n *Notebook) Log(ctx context.Context, limit int) (History, error) {
 
 	var h History
 	repo := n.ws.Repo()
+	snaps := map[git.OID]git.Snapshot{}
+	readSnap := func(tree git.OID) (git.Snapshot, error) {
+		if snap, ok := snaps[tree]; ok {
+			return snap, nil
+		}
+		snap, err := git.ReadSnapshot(repo, tree)
+		if err != nil {
+			return git.Snapshot{}, err
+		}
+		snaps[tree] = snap
+		return snap, nil
+	}
 	id := n.ws.Baseline().Head
 	for !id.IsZero() {
 		if len(h.Entries) == limit {
@@ -144,8 +169,14 @@ func (n *Notebook) Log(ctx context.Context, limit int) (History, error) {
 		if err != nil {
 			return History{}, storageIntegrity(ReasonEngineFailed, fmt.Errorf("read publication: %w", err), "read the history for the log")
 		}
-		h.Entries = append(h.Entries, LogEntry{Message: commit.Message})
+		entry := LogEntry{Author: commit.AuthorName, Created: commit.AuthorTime, Message: commit.Message}
 		if len(commit.Parents) == 0 {
+			cur, err := readSnap(commit.Tree)
+			if err != nil {
+				return History{}, storageIntegrity(ReasonEngineFailed, fmt.Errorf("read publication changes: %w", err), "read the history for the log")
+			}
+			entry.Changed = diffSummary(git.Snapshot{}, cur)
+			h.Entries = append(h.Entries, entry)
 			return h, nil
 		}
 		parent := commit.Parents[0]
@@ -154,10 +185,30 @@ func (n *Notebook) Log(ctx context.Context, limit int) (History, error) {
 			return History{}, storageIntegrity(ReasonEngineFailed, err, "read the history for the log")
 		}
 		if !present {
+			h.Entries = append(h.Entries, entry)
 			h.More = true
 			return h, nil
 		}
+		parentCommit, err := repo.ReadCommit(parent)
+		if err != nil {
+			return History{}, storageIntegrity(ReasonEngineFailed, fmt.Errorf("read publication: %w", err), "read the history for the log")
+		}
+		cur, err := readSnap(commit.Tree)
+		if err != nil {
+			return History{}, storageIntegrity(ReasonEngineFailed, fmt.Errorf("read publication changes: %w", err), "read the history for the log")
+		}
+		prev, err := readSnap(parentCommit.Tree)
+		if err != nil {
+			return History{}, storageIntegrity(ReasonEngineFailed, fmt.Errorf("read publication changes: %w", err), "read the history for the log")
+		}
+		entry.Changed = diffSummary(prev, cur)
+		h.Entries = append(h.Entries, entry)
 		id = parent
 	}
 	return h, nil
+}
+
+func diffSummary(base, cur git.Snapshot) *LogChange {
+	stat := git.DiffSnapshots(base, cur)
+	return &LogChange{Files: len(stat.Files), Insertions: stat.Insertions, Deletions: stat.Deletions}
 }

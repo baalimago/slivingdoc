@@ -54,6 +54,9 @@ func TestCreateCommitRootAndParent(t *testing.T) {
 	if got.Tree != empty || got.Message != "first" {
 		t.Fatalf("root commit = %+v", got)
 	}
+	if got.AuthorName != AuthorName || got.AuthorEmail != AuthorEmail || !got.AuthorTime.Equal(fakeTime()) {
+		t.Fatalf("root commit identity = %+v, want the fixed identity at the spec time", got)
+	}
 
 	// A normal commit has exactly the observed remote head as its single
 	// parent.

@@ -24,12 +24,16 @@ type TreeEntry struct {
 }
 
 // Commit is the Go-facing view of a Git commit object: its tree, parent
-// chain, and message. The engine always writes the fixed slivingdoc identity,
-// so that identity is not part of the value.
+// chain, author identity and time, and message. The engine writes the fixed
+// slivingdoc identity; reading it back keeps the stored values.
 type Commit struct {
-	Tree    OID
-	Parents []OID
-	Message string
+	Tree        OID
+	Parents     []OID
+	AuthorName  string
+	AuthorEmail string
+	// AuthorTime is the author timestamp, normalized to UTC.
+	AuthorTime time.Time
+	Message    string
 }
 
 // CommitSpec describes a commit for the engine to create. Author and

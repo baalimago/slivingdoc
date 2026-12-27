@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/baalimago/slivingdoc/internal/notebook"
@@ -50,7 +51,12 @@ type ChangeItem struct {
 
 // LogItem is one accepted publication.
 type LogItem struct {
-	Message string `json:"message"`
+	Author       string    `json:"author"`
+	Created      time.Time `json:"created"`
+	Message      string    `json:"message"`
+	FilesChanged *int      `json:"files_changed"`
+	Insertions   *int      `json:"insertions"`
+	Deletions    *int      `json:"deletions"`
 }
 
 // JSONOutput reports whether the router selected JSONL output. app cannot
@@ -110,7 +116,13 @@ func ReportStatusJSON(out io.Writer, st notebook.Status, path, target string) er
 func ReportLogJSON(out io.Writer, h notebook.History, path string) error {
 	entries := make([]LogItem, 0, len(h.Entries))
 	for _, e := range h.Entries {
-		entries = append(entries, LogItem{Message: plainLogMessage(e.Message)})
+		item := LogItem{Author: e.Author, Created: e.Created, Message: plainLogMessage(e.Message)}
+		if e.Changed != nil {
+			item.FilesChanged = new(e.Changed.Files)
+			item.Insertions = new(e.Changed.Insertions)
+			item.Deletions = new(e.Changed.Deletions)
+		}
+		entries = append(entries, item)
 	}
 	return WriteJSONLine(out, LogResult{
 		Type:          "log",
@@ -185,7 +197,8 @@ func ReportStatus(out io.Writer, st notebook.Status, err error, path, target, so
 	return nil
 }
 
-// ReportLog prints the recent publications, newest first, one line each.
+// ReportLog prints the recent publications, newest first, in a column table
+// whose metadata columns adapt to the stream's width.
 func ReportLog(out io.Writer, h notebook.History, err error, path string, env []string) error {
 	p := tui.Detect(out, EnvLookup(env))
 	if err != nil {
@@ -198,18 +211,10 @@ func ReportLog(out io.Writer, h notebook.History, err error, path string, env []
 		return nil
 	}
 	fmt.Fprintf(&b, "%s%s\n", p.Mark(tui.Done), p.Brand(path))
+	layout := newLogLayout(h.Entries, tui.Width(out))
+	b.WriteString(layout.header(p))
 	for _, e := range h.Entries {
-		first, _, multi := strings.Cut(strings.TrimSpace(e.Message), "\n")
-		first = strings.Map(func(r rune) rune {
-			if unicode.IsControl(r) {
-				return ' '
-			}
-			return r
-		}, first)
-		if multi {
-			first += " …"
-		}
-		fmt.Fprintf(&b, "  %s\n", first)
+		b.WriteString(layout.row(p, e))
 	}
 	if h.More {
 		b.WriteString(p.Dim("older publications exist: raise --limit to see more") + "\n")

@@ -92,6 +92,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"time"
 	"unsafe"
 
 	"github.com/baalimago/slivingdoc/internal/git"
@@ -348,10 +349,10 @@ func libgit2CreateCommit(repo *repoHandle, spec git.CommitSpec) (git.OID, error)
 	return id, nil
 }
 
-// libgit2ReadCommit returns the tree, parent chain, and message of a commit.
-// Parent IDs come from the commit object itself, so a shallow commit with
-// absent history still reads; libgit2 grafts declared shallow roots to zero
-// parents once the shallow file is loaded.
+// libgit2ReadCommit returns the tree, parent chain, author identity and time,
+// and message of a commit. Parent IDs come from the commit object itself, so
+// a shallow commit with absent history still reads; libgit2 grafts declared
+// shallow roots to zero parents once the shallow file is loaded.
 func libgit2ReadCommit(repo *repoHandle, id git.OID) (git.Commit, error) {
 	var (
 		cid    C.git_oid
@@ -372,7 +373,18 @@ func libgit2ReadCommit(repo *repoHandle, id git.OID) (git.Commit, error) {
 		C.sl_oid_to_bytes((*C.uchar)(unsafe.Pointer(&p[0])), C.git_commit_parent_id(commit, C.uint(i)))
 		parents = append(parents, p)
 	}
-	return git.Commit{Tree: tree, Parents: parents, Message: C.GoString(C.git_commit_message(commit))}, nil
+	sig := C.git_commit_author(commit)
+	if sig == nil {
+		return git.Commit{}, fmt.Errorf("read commit author: missing author signature")
+	}
+	return git.Commit{
+		Tree:        tree,
+		Parents:     parents,
+		AuthorName:  C.GoString(sig.name),
+		AuthorEmail: C.GoString(sig.email),
+		AuthorTime:  time.Unix(int64(sig.when.time), 0).UTC(),
+		Message:     C.GoString(C.git_commit_message(commit)),
+	}, nil
 }
 
 // libgit2MergeTrees merges three explicit trees without history-based

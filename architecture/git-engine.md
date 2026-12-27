@@ -9,7 +9,7 @@ Read this when: adding or changing a native operation, touching tree building, s
 | File | Purpose |
 |------|---------|
 | `internal/git/engine.go` | Package doc; `Engine` (`Open`, `Close`, `Version`, `Features`, `CreateRepo`, `OpenRepo`), `Repository` (12 narrow ops + `Close`), `Features`, `FeaturesFromMask`, `VersionMismatchError`, `NativeError`, `OID` (`[20]byte`) and `OID.String` |
-| `internal/git/types.go` | `FileMode` (`ModeBlob` 100644, `ModeTree` 040000), `TreeEntry`, `Commit`, `CommitSpec`, `AuthorName`/`AuthorEmail`, `IndexEntry`, `MergeIndex`, `MergeFileResult`, `MarkerRange`, `Conflict`, `MergeResult`, `Snapshot`, `File`, `Pack` |
+| `internal/git/types.go` | `FileMode` (`ModeBlob` 100644, `ModeTree` 040000), `TreeEntry`, `Commit` (tree, parents, author name/email/UTC time, message), `CommitSpec`, `AuthorName`/`AuthorEmail`, `IndexEntry`, `MergeIndex`, `MergeFileResult`, `MarkerRange`, `Conflict`, `MergeResult`, `Snapshot`, `File`, `Pack` |
 | `internal/git/oid.go` | `ParseOID` (40 lowercase hex only), `IsZero`, `MarshalJSON`, `ErrInvalidOID` |
 | `internal/git/tree.go` | `BuildTree`, `ReadSnapshot`, `walkTree`, `EmptyTree`, `SortTreeEntries`, `treeEntryLess` |
 | `internal/git/pack.go` | `ExportIncrement`, `ExportCheckpoint`, `ImportPack`, `MarkShallow`, `ValidateHistory`, `writePack`, `reachableFromCommit`, `treeClosure`, `treeClosureValidate` |
@@ -60,7 +60,7 @@ git2.repository.X → r.mu lock → usable() → xxxFn (seam var) → libgit2Xxx
 - `BuildTree` validates the snapshot, sorts by path, writes blobs and subtrees recursively, and sorts entries in Git tree order (`treeEntryLess`: byte order with directories compared as if suffixed by `/`, matching libgit2's `git_tree_entry_cmp`). The same snapshot always yields the same tree OID.
 - `ReadSnapshot` walks a tree, rejecting bad modes, unsafe names, and invalid content, so a hostile pack fails before any caller sees its state. Output is sorted by path.
 - `EmptyTree` writes the canonical empty tree (`4b825dc642cb6eb9a060e54bf8d69288fbee4904`); `workspace.Open` ensures it exists in every repository.
-- `CreateCommit` requires a non-zero tree and a message that is valid UTF-8 without U+0000. Identity is fixed `slivingdoc <slivingdoc@localhost>`; time is the spec time as Unix seconds with offset zero. `CreateCommit` accepts any parent list; each parent must exist locally (`git_commit_lookup` failure goes through `nativeLookupError`, so a missing parent carries `ErrObjectMissing`). The root-commit and single-parent (observed R head) shapes are notebook policy (`buildFirstProposal`, `buildIncrementProposal`).
+- `CreateCommit` requires a non-zero tree and a message that is valid UTF-8 without U+0000. Identity is fixed `slivingdoc <slivingdoc@localhost>`; time is the spec time as Unix seconds with offset zero. `ReadCommit` returns that stored tree, parents, author name, email and UTC author time, and message. `CreateCommit` accepts any parent list; each parent must exist locally (`git_commit_lookup` failure goes through `nativeLookupError`, so a missing parent carries `ErrObjectMissing`). The root-commit and single-parent (observed R head) shapes are notebook policy (`buildFirstProposal`, `buildIncrementProposal`).
 - Commit history is an internal aid for recent ancestry and pack planning, not a product contract.
 
 ### Three-tree merge
